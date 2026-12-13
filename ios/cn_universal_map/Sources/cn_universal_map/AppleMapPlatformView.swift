@@ -529,6 +529,18 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         let markerMgr = AppleMapMarkerManager(mapView: mkView, registrar: registrar)
         let overlayMgr = AppleMapOverlayManager(mapView: mkView)
 
+        mountedContext = MountedMapContext(
+            mapView: mkView,
+            markerManager: markerMgr,
+            overlayManager: overlayMgr,
+            lastAppliedSize: containerView.bounds.size
+        )
+
+        // 先挂载 mountedContext 并绑定 delegate，再添加初始标点与覆盖物，
+        // 避免 MKMapView.addOverlays 在 delegate/context 就绪前缓存空渲染器导致首屏折线/围栏隐身
+        mkView.delegate = self
+        setupTapGesture(on: mkView)
+
         let initialMarkers = spec.markers.values
         markerMgr.applyInitial(
             markers: initialMarkers.isEmpty ? nil : initialMarkers,
@@ -541,16 +553,6 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             polylines: initialPolylines.isEmpty ? nil : initialPolylines,
             circles: initialCircles.isEmpty ? nil : initialCircles,
             polygons: initialPolygons.isEmpty ? nil : initialPolygons
-        )
-
-        mkView.delegate = self
-        setupTapGesture(on: mkView)
-
-        mountedContext = MountedMapContext(
-            mapView: mkView,
-            markerManager: markerMgr,
-            overlayManager: overlayMgr,
-            lastAppliedSize: containerView.bounds.size
         )
 
         if !pendingReadyResults.isEmpty {
