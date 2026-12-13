@@ -2,20 +2,31 @@ import CoreLocation
 import MapKit
 import UIKit
 
-/// Apple MapKit 相机换算与抽屉安全区纯数学偏移助手。
+/// Apple MapKit 相机换算、物理视口中心逆投影与抽屉安全区纯数学偏移助手。
 ///
 /// 核心设计：
-/// 1. 使用屏幕左右中点 `MKMapPoint` 欧氏距离反推 `zoom`（对任意旋转角严格不变，避免 AABB 膨胀失真）。
-/// 2. `moveCamera` 严禁篡改 `mapView.layoutMargins`，采用旋转感知 Web Mercator（`MKMapPoint`）纯数学偏移，
-///    确保法律水印与 `pointToLatLng` 坐标系双端 100% 一致。
-/// 3. `fitBounds` 在调用 `setVisibleMapRect` 前先按 `maxZoom` 钳制最小包围盒尺寸，避免近点贴脸放大后二次回弹。
+/// 1. 使用屏幕左右中点 `MKMapPoint` 欧氏距离反推 `zoom`（对任意旋转角与 `layoutMargins` 严格不变）。
+/// 2. 彻底解耦 `mapView.layoutMargins`（仅用于合规托起法律水印）对 `setVisibleMapRect` / `setCamera` / `centerCoordinate`
+///    的视口压缩与中心上移污染：所有相机读写均精确换算回物理全屏视口 `mapView.bounds`，与 Android 瓦片引擎 100% 像素级一致。
+/// 3. `fitBounds` 自动扣除当前生效的 `layoutMargins`，并在调用前按 `maxZoom` 钳制最小包围盒尺寸，杜绝双重底边距叠加。
 enum AppleMapCameraHelper {
     private static let minZoom: Double = 2.0
     private static let maxZoomLimit: Double = 20.0
     private static let tileSizePt: Double = 256.0
     private static let defaultFovHalfTan: Double = tan(15.0 * .pi / 180.0)
 
-    /// 旋转不变的当前 Web Mercator 缩放级别反推。
+    /// 返回 `mapView` 物理几何中心 `(bounds.midX, bounds.midY)` 对应的地理坐标（完全不受 `layoutMargins` 影响）。
+    static func physicalCenterCoordinate(for mapView: MKMapView) -> CLLocationCoordinate2D {
+        guard mapView.bounds.width > 1.0, mapView.bounds.height > 1.0 else {
+            return mapView.centerCoordinate
+        }
+        return mapView.convert(
+            CGPoint(x: mapView.bounds.midX, y: mapView.bounds.midY),
+            toCoordinateFrom: mapView
+        )
+    }
+
+    /// 旋转与 `layoutMargins` 均不变的当前 Web Mercator 缩放级别反推。
     static func currentZoom(for mapView: MKMapView) -> Double {
         let width = Double(mapView.bounds.width)
         guard width > 1.0, mapView.bounds.height > 1.0 else {
@@ -34,7 +45,17 @@ enum AppleMapCameraHelper {
         return clampZoom(rawZoom)
     }
 
-    /// 移动相机至目标 GCJ-02 坐标，支持指定初始/目标朝向与旋转感知上下遮挡区视觉居中。
+    /// 计算 MapKit 扣除 `layoutMargins` 后的内部焦点框（若边距异常过大则安全回退至 `bounds`）。
+    private static func effectiveMarginInsetBounds(for mapView: MKMapView) -> CGRect {
+        let bounds = mapView.bounds
+        let inset = bounds.inset(by: mapView.layoutMargins)
+        if inset.width > 32.0 && inset.height > 32.0 {
+            return inset
+        }
+        return bounds
+    }
+
+    /// 移动相机至目标 GCJ-02 坐标，支持指定初始/目标朝向、上下遮挡区视觉居中及 `layoutMargins` 逆投影抵消。
     static func moveCamera(
         on mapView: MKMapView,
         target: CLLocationCoordinate2D,
@@ -55,6 +76,7 @@ enum AppleMapCameraHelper {
             .truncatingRemainder(dividingBy: 360.0)
 
         let mapPointsPerPt = MKMapSize.world.width / (tileSizePt * pow(2.0, targetZoom))
+        // shiftedCoord 是期望落在物理视口正中心 (bounds.midX, bounds.midY) 的坐标
         let shiftedCoord = visualShiftedCoordinate(
             target: target,
             targetZoom: targetZoom,
@@ -64,13 +86,35 @@ enum AppleMapCameraHelper {
         )
         let shiftedPoint = MKMapPoint(shiftedCoord)
 
-        // 正北朝向且当前无旋转时直接使用 MKMapRect 精确定位（100% 亚像素对齐 Web Mercator）
+        // 逆投影抵消 mapView.layoutMargins 对 MapKit 内部相机中心与视口高度的偏移：
+        // MapKit 会将 setVisibleMapRect / setCamera 的目标对齐到 insetBounds 中心并按 insetBounds 尺寸缩放
+        let insetBounds = effectiveMarginInsetBounds(for: mapView)
+        let deltaScreenX = Double(insetBounds.midX - bounds.midX)
+        let deltaScreenY = Double(insetBounds.midY - bounds.midY)
+
+        let focalMapPoint: MKMapPoint
+        if abs(deltaScreenX) > 0.25 || abs(deltaScreenY) > 0.25 {
+            let rad = normalizedHeading * .pi / 180.0
+            let cosH = cos(rad)
+            let sinH = sin(rad)
+            let offsetMapX = (deltaScreenX * cosH - deltaScreenY * sinH) * mapPointsPerPt
+            let offsetMapY = (deltaScreenX * sinH + deltaScreenY * cosH) * mapPointsPerPt
+            focalMapPoint = MKMapPoint(
+                x: min(max(shiftedPoint.x + offsetMapX, 0.0), MKMapSize.world.width),
+                y: min(max(shiftedPoint.y + offsetMapY, 0.0), MKMapSize.world.height)
+            )
+        } else {
+            focalMapPoint = shiftedPoint
+        }
+        let focalCoord = focalMapPoint.coordinate
+
+        // 正北朝向且当前无旋转时直接使用与 insetBounds 等比例的 MKMapRect 精确定位（零缩放失真、零中心上移）
         if abs(normalizedHeading) < 0.01 && abs(mapView.camera.heading) < 0.01 {
-            let rectWidth = Double(bounds.width) * mapPointsPerPt
-            let rectHeight = Double(bounds.height) * mapPointsPerPt
+            let rectWidth = Double(insetBounds.width) * mapPointsPerPt
+            let rectHeight = Double(insetBounds.height) * mapPointsPerPt
             let rect = MKMapRect(
-                x: shiftedPoint.x - rectWidth * 0.5,
-                y: shiftedPoint.y - rectHeight * 0.5,
+                x: focalMapPoint.x - rectWidth * 0.5,
+                y: focalMapPoint.y - rectHeight * 0.5,
                 width: rectWidth,
                 height: rectHeight
             )
@@ -78,16 +122,17 @@ enum AppleMapCameraHelper {
             return
         }
 
-        // 存在旋转角或需从旋转态一次性设置朝向：构造原子 MKMapCamera 避免双动画冲突
+        // 存在旋转角或需从旋转态一次性设置朝向：按 insetBounds 高度换算相机距离，构造原子 MKMapCamera
         let distance = computeCameraDistance(
             on: mapView,
-            latitude: shiftedCoord.latitude,
+            insetBounds: insetBounds,
+            latitude: focalCoord.latitude,
             liveZoom: liveZoom,
             targetZoom: targetZoom,
             mapPointsPerPt: mapPointsPerPt
         )
         let camera = MKMapCamera(
-            lookingAtCenter: shiftedCoord,
+            lookingAtCenter: focalCoord,
             fromDistance: distance,
             pitch: 0.0,
             heading: normalizedHeading
@@ -95,7 +140,7 @@ enum AppleMapCameraHelper {
         mapView.setCamera(camera, animated: animated)
     }
 
-    /// 框选多点并在设置前对 `MKMapRect` 施加 `maxZoom` 最小包围盒钳制。
+    /// 框选多点：自动扣除已生效的 `mapView.layoutMargins` 防止双重边距叠加，并施加 `maxZoom` 钳制。
     static func fitBounds(
         on mapView: MKMapView,
         points: [CLLocationCoordinate2D],
@@ -127,10 +172,20 @@ enum AppleMapCameraHelper {
             rect = rect.union(pointRect)
         }
 
+        let margins = mapView.layoutMargins
+        let residualPadding = UIEdgeInsets(
+            top: max(0.0, padding.top - margins.top),
+            left: max(0.0, padding.left - margins.left),
+            bottom: max(0.0, padding.bottom - margins.bottom),
+            right: max(0.0, padding.right - margins.right)
+        )
+
         let clampedMaxZoom = clampZoom(maxZoom)
         let minMapPointsPerPt = MKMapSize.world.width / (tileSizePt * pow(2.0, clampedMaxZoom))
-        let effectiveWidth = max(32.0, Double(bounds.width - padding.left - padding.right))
-        let effectiveHeight = max(32.0, Double(bounds.height - padding.top - padding.bottom))
+        let totalHorizontalPad = margins.left + residualPadding.left + margins.right + residualPadding.right
+        let totalVerticalPad = margins.top + residualPadding.top + margins.bottom + residualPadding.bottom
+        let effectiveWidth = max(32.0, Double(bounds.width - totalHorizontalPad))
+        let effectiveHeight = max(32.0, Double(bounds.height - totalVerticalPad))
 
         let minRectWidth = effectiveWidth * minMapPointsPerPt
         let minRectHeight = effectiveHeight * minMapPointsPerPt
@@ -151,18 +206,28 @@ enum AppleMapCameraHelper {
             resetCam.heading = 0.0
             mapView.setCamera(resetCam, animated: false)
         }
-        mapView.setVisibleMapRect(rect, edgePadding: padding, animated: animated)
+        mapView.setVisibleMapRect(rect, edgePadding: residualPadding, animated: animated)
     }
 
-    /// 恢复地图 0° 正北朝向。
+    /// 恢复地图 0° 正北朝向（保持物理视口中心与缩放不变）。
     static func resetNorth(on mapView: MKMapView, animated: Bool) {
-        guard let camera = mapView.camera.copy() as? MKMapCamera else { return }
-        camera.heading = 0.0
-        mapView.setCamera(camera, animated: animated)
+        let physicalCenter = physicalCenterCoordinate(for: mapView)
+        let liveZoom = currentZoom(for: mapView)
+        moveCamera(
+            on: mapView,
+            target: physicalCenter,
+            zoom: liveZoom,
+            bearing: 0.0,
+            resetRotation: true,
+            animated: animated,
+            topOverlayHeight: 0.0,
+            bottomOverlayHeight: 0.0
+        )
     }
 
     private static func computeCameraDistance(
         on mapView: MKMapView,
+        insetBounds: CGRect,
         latitude: CLLocationDegrees,
         liveZoom: Double,
         targetZoom: Double,
@@ -177,7 +242,7 @@ enum AppleMapCameraHelper {
         }
         let pointsPerMeter = max(MKMapPointsPerMeterAtLatitude(latitude), 1e-6)
         let metersPerPt = mapPointsPerPt / pointsPerMeter
-        let visibleHeightMeters = Double(mapView.bounds.height) * metersPerPt
+        let visibleHeightMeters = Double(insetBounds.height) * metersPerPt
         return max(visibleHeightMeters / (2.0 * defaultFovHalfTan), 50.0)
     }
 
@@ -185,7 +250,7 @@ enum AppleMapCameraHelper {
         clampZoom(zoom)
     }
 
-    /// 计算考虑上下遮挡区与旋转角后的视觉居中地理坐标。
+    /// 计算考虑上下遮挡区与旋转角后期望落在物理视口中心的地理坐标。
     static func visualShiftedCoordinate(
         target: CLLocationCoordinate2D,
         targetZoom: Double,

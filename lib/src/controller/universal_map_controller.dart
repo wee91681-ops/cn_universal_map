@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 
 import '../types/map_capabilities.dart';
 import '../types/map_types.dart';
+import '../utils/map_camera_framing_solver.dart';
+import '../utils/map_viewport_bounds.dart';
 import 'map_controller_backend.dart';
 
 /// 跨端统一地图控制器。
@@ -161,6 +164,99 @@ class UniversalMapController {
     final backend = _backend;
     if (backend == null) return Future<LatLng?>.value(null);
     return backend.pointToLatLng(localPoint);
+  }
+
+  /// 智能感知场景构图：自动耦合 [markers] / [weightedMarkers] 的真实像素包络、
+  /// [polylines] / [weightedPolylines] 的弧长视觉质心、顶底遮挡净舞台与局部悬浮控件障碍框 [obstacles]，
+  /// 一次性求解最优 `(targetCenter, targetZoom)` 并以正北、零二次偏移驱动相机。
+  ///
+  /// 若当前净舞台高度不足 [minStageHeight]（如底部抽屉拉至全屏阅读态），安全跳过移图并返回 `null`。
+  Future<MapFramingSolution?> frameScene({
+    required Size viewportSize,
+    double topObstruction = 0.0,
+    double bottomObstruction = 0.0,
+    Iterable<MapPolyline> polylines = const [],
+    Iterable<MapFramingPolyline>? weightedPolylines,
+    Iterable<MapMarker> markers = const [],
+    Iterable<MapFramingMarker>? weightedMarkers,
+    List<Rect> obstacles = const [],
+    double minStageHeight = 120.0,
+    double minContextSpanMeters = 250.0,
+    bool animated = true,
+  }) async {
+    if (_isDisposed) return null;
+
+    final resolvedPolylines = <MapFramingPolyline>[
+      for (final p in polylines) MapFramingPolyline.fromMapPolyline(p),
+      ...?weightedPolylines,
+    ];
+    final resolvedMarkers = <MapFramingMarker>[
+      for (final m in markers) MapFramingMarker.fromMapMarker(m),
+      ...?weightedMarkers,
+    ];
+
+    final solution = MapCameraFramingSolver.solve(
+      viewportSize: viewportSize,
+      topObstruction: topObstruction,
+      bottomObstruction: bottomObstruction,
+      polylines: resolvedPolylines,
+      markers: resolvedMarkers,
+      obstacles: obstacles,
+      minStageHeight: minStageHeight,
+      minContextSpanMeters: minContextSpanMeters,
+    );
+    if (solution == null) return null;
+
+    await moveCamera(
+      target: solution.targetCenter,
+      zoom: solution.targetZoom,
+      resetRotation: true,
+      animated: animated,
+      topOverlayHeight: 0.0,
+      bottomOverlayHeight: 0.0,
+    );
+    return solution;
+  }
+
+  /// 读取当前屏幕可视经纬度边界（优先通过引擎真实屏幕角点反投，未挂载时自动退回 Web Mercator 估算）。
+  Future<MapViewportBounds> resolveViewportBounds({
+    required Size viewportSize,
+    required LatLng fallbackCenter,
+    required double fallbackZoom,
+    double bufferRatio = 0.10,
+  }) async {
+    if (isAttached && viewportSize.width > 0 && viewportSize.height > 0) {
+      try {
+        final results = await Future.wait<LatLng?>([
+          pointToLatLng(Offset.zero),
+          pointToLatLng(Offset(viewportSize.width, viewportSize.height)),
+        ]);
+        final topLeft = results[0];
+        final bottomRight = results[1];
+        if (topLeft != null &&
+            bottomRight != null &&
+            topLeft.isValid &&
+            bottomRight.isValid) {
+          final raw = MapViewportBounds(
+            minLat: math.min(topLeft.latitude, bottomRight.latitude),
+            maxLat: math.max(topLeft.latitude, bottomRight.latitude),
+            minLng: math.min(topLeft.longitude, bottomRight.longitude),
+            maxLng: math.max(topLeft.longitude, bottomRight.longitude),
+          );
+          if ((raw.maxLat - raw.minLat) > 1e-5 &&
+              (raw.maxLng - raw.minLng) > 1e-5) {
+            return raw.expandedBy(bufferRatio);
+          }
+        }
+      } catch (_) {
+        // 退回 Web Mercator 相机估算
+      }
+    }
+    return MapViewportBounds.estimateFromCamera(
+      center: fallbackCenter,
+      zoom: fallbackZoom,
+      viewportSize: viewportSize,
+    ).expandedBy(bufferRatio);
   }
 
   Future<void> _enqueueCameraCommand(

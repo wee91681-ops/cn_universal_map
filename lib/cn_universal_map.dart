@@ -39,6 +39,14 @@ export 'src/types/map_types.dart'
         MapStyle,
         MarkerType,
         TapCallback;
+export 'src/utils/map_camera_framing_solver.dart'
+    show
+        MapCameraFramingSolver,
+        MapFramingMarker,
+        MapFramingPolyline,
+        MapFramingSolution,
+        MapRouteFocusEvaluation;
+export 'src/utils/map_viewport_bounds.dart' show MapViewportBounds;
 export 'src/utils/marker_icon_generator.dart'
     show MarkerBubbleStyle, MarkerIconGenerator;
 export 'src/widgets/universal_map_view.dart' show UniversalMapView;

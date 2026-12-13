@@ -209,7 +209,7 @@ private enum CameraSpec {
     }
 }
 
-/// 同步写入 `MKMapView` 后立即读回的实测落盘快照（天然吸收旋转视场角换算与 `maxZoom` 钳制偏差）。
+/// 同步写入 `MKMapView` 后立即读回的物理视口实测落盘快照（免疫 `layoutMargins` 影响，吸收旋转视场角与 `maxZoom` 钳制偏差）。
 private struct AppliedCameraSnapshot {
     let centerCoordinate: CLLocationCoordinate2D
     let zoom: Double
@@ -217,7 +217,7 @@ private struct AppliedCameraSnapshot {
 
     static func capture(from mapView: MKMapView) -> AppliedCameraSnapshot {
         AppliedCameraSnapshot(
-            centerCoordinate: mapView.centerCoordinate,
+            centerCoordinate: AppleMapCameraHelper.physicalCenterCoordinate(for: mapView),
             zoom: AppleMapCameraHelper.currentZoom(for: mapView),
             heading: mapView.camera.heading
         )
@@ -437,7 +437,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             let dh = abs(newBounds.height - ctx.lastAppliedSize.height)
             guard dw > 0.5 || dh > 0.5 else { return }
 
-            let preResizeCenter = ctx.mapView.centerCoordinate
+            let preResizeCenter = AppleMapCameraHelper.physicalCenterCoordinate(for: ctx.mapView)
             let preResizeZoom = AppleMapCameraHelper.currentZoom(for: ctx.mapView)
             let preResizeHeading = ctx.mapView.camera.heading
 
@@ -501,13 +501,17 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
 
         // 以真实非零视口直接实例化 MKMapView（不设 autoresizingMask，由 handleValidLayout 显式维持相机不变性）
         let mkView = MKMapView(frame: containerView.bounds)
+        mkView.insetsLayoutMarginsFromSafeArea = false
         mkView.showsCompass = false
         mkView.showsScale = false
         mkView.isPitchEnabled = false
 
-        syncStoredOptions(to: mkView, forceSyncConfiguration: true)
-
         containerView.addSubview(mkView)
+        syncStoredOptions(
+            to: mkView,
+            forceSyncConfiguration: true,
+            preserveCameraOnMarginChange: false
+        )
         mkView.layoutIfNeeded()
 
         // 在绑定 delegate 前同步落盘初始相机并捕获实测快照，消除冷启动 1x1 退化视口引发的系统重置
@@ -720,7 +724,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         case "camera#resetNorth":
             let animated = (args["animated"] as? Bool) ?? true
             if let ctx = mountedContext {
-                let liveCenter = ctx.mapView.centerCoordinate
+                let liveCenter = AppleMapCameraHelper.physicalCenterCoordinate(for: ctx.mapView)
                 let liveZoom = AppleMapCameraHelper.currentZoom(for: ctx.mapView)
                 let spec = CameraSpec.move(
                     target: liveCenter,
@@ -801,7 +805,11 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         case "map#setOptions":
             let configChanged = updateStoredOptions(from: args)
             if let ctx = mountedContext {
-                syncStoredOptions(to: ctx.mapView, forceSyncConfiguration: configChanged)
+                syncStoredOptions(
+                    to: ctx.mapView,
+                    forceSyncConfiguration: configChanged,
+                    preserveCameraOnMarginChange: true
+                )
             }
             result(nil)
 
@@ -838,7 +846,11 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         return configChanged
     }
 
-    private func syncStoredOptions(to mapView: MKMapView, forceSyncConfiguration: Bool) {
+    private func syncStoredOptions(
+        to mapView: MKMapView,
+        forceSyncConfiguration: Bool,
+        preserveCameraOnMarginChange: Bool
+    ) {
         if let isDark = currentIsDark {
             let targetStyle: UIUserInterfaceStyle = isDark ? .dark : .light
             if mapView.overrideUserInterfaceStyle != targetStyle {
@@ -852,10 +864,51 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         if forceSyncConfiguration {
             syncMapConfiguration(on: mapView)
         }
-        if let bottomInset = currentAttributionBottomInset {
-            let clampedBottom = max(0.0, CGFloat(bottomInset))
-            let targetMargins = UIEdgeInsets(top: 0, left: 0, bottom: clampedBottom, right: 0)
-            if mapView.layoutMargins != targetMargins {
+
+        let safeBottom = max(
+            0.0,
+            mapView.window?.safeAreaInsets.bottom ?? containerView.safeAreaInsets.bottom
+        )
+        let requestedBottom = max(0.0, CGFloat(currentAttributionBottomInset ?? 0.0))
+        let effectiveBottom = max(requestedBottom, safeBottom)
+        let targetMargins = UIEdgeInsets(top: 0, left: 0, bottom: effectiveBottom, right: 0)
+        if mapView.layoutMargins != targetMargins {
+            if preserveCameraOnMarginChange,
+               mapView.bounds.width > 1.0,
+               mapView.bounds.height > 1.0 {
+                let preCenter = AppleMapCameraHelper.physicalCenterCoordinate(for: mapView)
+                let preZoom = AppleMapCameraHelper.currentZoom(for: mapView)
+                let preHeading = mapView.camera.heading
+                performProgrammaticMove {
+                    mapView.layoutMargins = targetMargins
+                    mapView.layoutIfNeeded()
+                    if !hasActiveUserMapGesture(), apiTransitionDepth == 0 {
+                        switch cameraOwnership {
+                        case let .guarding(spec, _, corrections):
+                            spec.apply(to: mapView, animated: false)
+                            let refreshed = AppliedCameraSnapshot.capture(from: mapView)
+                            cameraOwnership = .guarding(
+                                spec: spec,
+                                applied: refreshed,
+                                corrections: corrections
+                            )
+                        case .userControlled:
+                            AppleMapCameraHelper.moveCamera(
+                                on: mapView,
+                                target: preCenter,
+                                zoom: preZoom,
+                                bearing: preHeading,
+                                resetRotation: abs(preHeading) < 0.01,
+                                animated: false,
+                                topOverlayHeight: 0.0,
+                                bottomOverlayHeight: 0.0
+                            )
+                        case .animatingApi:
+                            break
+                        }
+                    }
+                }
+            } else {
                 mapView.layoutMargins = targetMargins
             }
         }
@@ -1252,7 +1305,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     private func currentCameraPayload(for mapView: MKMapView, hasGesture: Bool) -> [String: Any] {
-        let center = mapView.centerCoordinate
+        let center = AppleMapCameraHelper.physicalCenterCoordinate(for: mapView)
         return [
             "lat": center.latitude,
             "lng": center.longitude,
