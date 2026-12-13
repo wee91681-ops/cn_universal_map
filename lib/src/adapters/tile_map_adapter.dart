@@ -280,8 +280,7 @@ class _TileMapWidgetState extends State<_TileMapWidget> {
       widget.onCameraMove?.call(pos);
     }
 
-    if (event is fmap.MapEventMoveEnd ||
-        event is fmap.MapEventFlingAnimationEnd ||
+    if (event is fmap.MapEventFlingAnimationEnd ||
         event is fmap.MapEventFlingAnimationNotStarted ||
         event is fmap.MapEventRotateEnd ||
         event is fmap.MapEventDoubleTapZoomEnd ||

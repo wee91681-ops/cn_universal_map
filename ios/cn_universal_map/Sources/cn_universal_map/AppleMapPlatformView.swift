@@ -543,10 +543,17 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         guard !isDisposed else { return }
         if let cluster = view.annotation as? MKClusterAnnotation {
             mapView.deselectAnnotation(cluster, animated: false)
-            let members = cluster.memberAnnotations
-            guard !members.isEmpty else { return }
+            let coordinates = cluster.memberAnnotations.map(\.coordinate)
+            guard !coordinates.isEmpty else { return }
             performProgrammaticMove {
-                mapView.showAnnotations(members, animated: true)
+                AppleMapCameraHelper.fitBounds(
+                    on: mapView,
+                    points: coordinates,
+                    padding: UIEdgeInsets(top: 72, left: 48, bottom: 120, right: 48),
+                    maxZoom: 16.5,
+                    resetRotation: false,
+                    animated: true
+                )
             }
             return
         }
