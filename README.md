@@ -1,10 +1,13 @@
 # `cn_universal_map` 使用文档
 
-`cn_universal_map` 是面向国内业务场景的跨端统一地图 Flutter 插件：
+`cn_universal_map` 是面向国内业务场景的跨端统一地图 Flutter 插件（当前版本：`v0.3.0`）：
 
-- **iOS 端**：内置原生 Apple `MapKit`（`MKMapView`），中国内地免费使用高德矢量底图，支持 120Hz ProMotion、App 内深浅色热同步、原生朝向蓝点、原生聚合与实时路况，并提供 SwiftPM + CocoaPods 双轨打包。
-- **Android / 降级 / 测试端**：基于 `flutter_map` v8+ 多源离线瓦片，支持整层深色滤镜、48dp 屏幕步长导航方向箭头、内置脉冲蓝点与 `TileSourceConfig` 响应式热更新；同时预留隐私合规门面与 Android 插件壳，便于后续零侵入切换商业矢量引擎。
+- **iOS 端**：内置原生 Apple `MapKit`（`MKMapView`），中国内地免费使用高德矢量底图，支持 120Hz ProMotion、App 内深浅色热同步、原生朝向蓝点、原生聚合展开与 `onClusterTap`、实时路况，并提供 SwiftPM + CocoaPods 双轨打包；`v0.2.0+` 起支持延迟至真实非零尺寸挂载、RPC Ready 握手、冷启动相机防回弹守卫及 `layoutMargins` 与相机解耦。
+- **Android / 降级 / 测试端**：基于 `flutter_map` v8+ 多源离线瓦片，支持整层深色滤镜、48dp 屏幕步长导航方向箭头、内置脉冲蓝点、`TileSourceConfig` 响应式热更新与 **260ms 可手势打断平滑相机过渡动画**；同时预留隐私合规门面与 Android 插件壳，便于后续零侵入切换商业矢量引擎。
+- **跨端智能相机构图与可视边界（v0.3.0）**：内置纯数学 Web Mercator 感知型构图求解器 `MapCameraFramingSolver`、`controller.frameScene(...)` 与 `controller.resolveViewportBounds(...)`，自动耦合标点像素包络、折线弧长质心、上下抽屉遮挡与局部悬浮控件障碍框，双端构图 100% 一致。
 - **统一 WGS-84 契约**：所有对外入参/出参经纬度严格为 **WGS-84**，插件内部按 GCJ-02 偏移区（中国内地及海南岛）精细边界多边形自动透明纠偏，业务层零感知且绝不误伤港澳台及日韩东南亚等非偏移区。
+
+> 完整版本变更记录请参阅 [CHANGELOG.md](./CHANGELOG.md)。
 
 ---
 
@@ -33,7 +36,7 @@ dependencies:
   cn_universal_map:
     git:
       url: https://github.com/wee91681-ops/cn_universal_map.git
-      ref: v0.1.0
+      ref: v0.3.0
 ```
 
 ### iOS 端原生配置（宿主）
@@ -180,7 +183,7 @@ class _OrderMapPageState extends State<OrderMapPage> {
           showDirectionArrows: true, // 双端统一 48dp/pt 步长方向箭头
         ),
       },
-      onMapReady: () => setState(() {}), // 刷新 capabilities 驱动的功能按钮
+      onMapReady: () => setState(() {}), // 视图几何与控制器就绪后刷新 capabilities 按钮
       onTap: (latLng) => debugPrint('点击地图(WGS-84): $latLng'),
     );
   }
@@ -193,7 +196,11 @@ class _OrderMapPageState extends State<OrderMapPage> {
 
 ### 4.1 选点页（区分手势拖动与代码移图）
 
-插件已彻底去除顶层 300ms 延迟补丁，`onCameraMoveEnd` 由双端引擎保证**真实停稳时触发**并携带 `pos.hasGesture`，业务层无需再写 `_isProgrammaticMove + Future.delayed(800ms)`：
+插件已彻底去除顶层 300ms 延迟补丁，`onCameraMoveEnd` 由双端引擎保证**真实停稳时触发**（并自动合并去重），同时严格区分用户手势（`hasGesture: true`）与代码移图（`hasGesture: false`），业务层无需再写 `_isProgrammaticMove + Future.delayed(800ms)`：
+
+- **iOS 端**：冷启动延迟至非零真实尺寸挂载 + 相机守卫，彻底杜绝初始化阶段误报 `hasGesture: true` 或跳回中国/世界全图的问题。
+- **Android / 瓦片端**：`moveCamera` / `resetNorth` 支持 260ms 可手势打断平滑过渡动画，并在编程移图结束后同样对齐触发 `onCameraMoveEnd(hasGesture: false)`。
+- **`onMapReady` 严格契约**：触发时保证底层视图已完成有效非零尺寸布局、`initialCameraPosition` 已落盘、`controller` 已挂载（并重放完排队指令）、`pointToLatLng` 立即可用；且不阻塞等待网络瓦片加载，飞行模式/弱网下同样即时触发。
 
 ```dart
 UniversalMapView(
@@ -215,9 +222,41 @@ UniversalMapView(
 );
 ```
 
-### 4.2 全屏地图 + 底部抽屉避让居中
+### 4.2 感知型智能场景构图（`frameScene`）与悬浮障碍避让（v0.3.0）
 
-在有顶部浮岛和底部 `DraggableScrollableSheet` 的页面，直接传入上下遮挡高度即可将目标点视觉居中到可视区正中（底层采用纯数学旋转 Mercator 偏移，不破坏水印位置与 `pointToLatLng`）：
+对于包含**顶部浮岛、底部可拖拽抽屉、局部悬浮按钮、路线折线与带尺寸/锚点标点**的复杂业务页面，推荐使用 `controller.frameScene(...)` 替代手工估算 `fitBounds` 边距：
+
+- **真实像素包络耦合**：自动读取 `MapMarker.width / height / anchor`（例如水滴针向上伸出 45pt）和 `MapPolyline` 弧长质心，确保标点头顶和路线弯道不被上下遮挡裁切。
+- **显著性权重**：通过 `weightedPolylines` / `weightedMarkers` 为主路线（如 `1.0`）与引导段（如 `0.45`）分配视觉权重。
+- **温和光学焦点**：当底部抽屉遮挡明显高于顶部时，自动在安全余量内将视觉重心对齐至净舞台水平正中、垂直偏上 3.8% 的光学舒适点。
+- **悬浮控件障碍避让**：传入局部悬浮按钮/气泡的 `List<Rect> obstacles`，优先在安全余量内零损平移避让，余量不足时自动择取最高 `zoom` 的避让边界。
+- **全屏抽屉安全跳过**：若净舞台高度低于 `minStageHeight`（默认 `120.0`），安全跳过移图并返回 `null`。
+
+```dart
+final solution = await _controller.frameScene(
+  viewportSize: MediaQuery.sizeOf(context),
+  topObstruction: MediaQuery.paddingOf(context).top + 64.0,
+  bottomObstruction: screenHeight * currentDrawerExtent,
+  weightedPolylines: [
+    MapFramingPolyline.fromMapPolyline(mainRoute, salienceWeight: 1.0),
+    MapFramingPolyline.fromMapPolyline(approachRoute, salienceWeight: 0.45),
+  ],
+  markers: currentMarkers,
+  obstacles: [
+    // 右下角悬浮定位/路况按钮的局部屏幕矩形（相对地图左上角）
+    Rect.fromLTWH(screenWidth - 64, stageBottom - 120, 52, 108),
+  ],
+  minStageHeight: 120.0,
+  minContextSpanMeters: 250.0,
+  animated: true,
+);
+```
+
+> **引导段 vs 主体路线焦点失衡评估**：当用户当前位置距离任务主路线非常远时，可调用 `MapCameraFramingSolver.evaluateFocus(approachOrigin: userPos, primaryNodes: [start, end])`，根据返回的 `showFocusToggle` 与 `preferPrimaryRouteByDefault` 决定是否展示「看全程 / 聚焦主路线」切换按钮。
+
+#### 单点避让居中（`moveCamera`）
+
+若只需将单个目标点视觉居中到可视区正中，可直接调用 `moveCamera` 并传入上下遮挡高度（底层采用纯数学旋转 Mercator 偏移；iOS 端 `attributionBottomInset` 已与相机解耦，不破坏水印位置与 `pointToLatLng`）：
 
 ```dart
 await _controller.moveCamera(
@@ -231,7 +270,24 @@ await _controller.moveCamera(
 
 > **手势共存说明**：iOS 端内置 `EdgeBackFriendlyEagerGestureRecognizer`，屏幕左侧 `0~24pt` 自动让位给系统边缘右滑返回，其余裸露地图区域多指操作直达 `MKMapView`，上层 `Stack` 中的抽屉与按钮不会穿透。
 
-### 4.3 动态价格/文字气泡标点（L2 `MarkerIconGenerator`）
+### 4.3 读取当前屏幕可视边界（`resolveViewportBounds`）
+
+按当前视野拉取周边订单/门店或做屏内覆盖物裁剪时，使用 `controller.resolveViewportBounds(...)`（优先通过引擎真实屏幕角点反投，未挂载时自动退回 Web Mercator 估算，并默认向外扩展 `10%` 缓冲区防边缘微移抖动）：
+
+```dart
+final bounds = await _controller.resolveViewportBounds(
+  viewportSize: MediaQuery.sizeOf(context),
+  fallbackCenter: _lastCameraPos.target,
+  fallbackZoom: _lastCameraPos.zoom,
+  bufferRatio: 0.10,
+);
+
+final visibleOrders = allOrders
+    .where((o) => bounds.contains(o.lat, o.lng))
+    .toList();
+```
+
+### 4.4 动态价格/文字气泡标点（L2 `MarkerIconGenerator`）
 
 原生 `MKAnnotationView` 不支持直接渲染 Flutter Widget。需要展示价格气泡、门店标签等动态图标时，使用内置 `MarkerIconGenerator` 生成带确定性 `cacheKey` 的 `MapIcon`：
 
@@ -258,7 +314,9 @@ Future<MapMarker> buildPriceMarker(String orderId, LatLng pos, String price) asy
 }
 ```
 
-### 4.4 电子围栏（`MapCircle` / `MapPolygon`）与原生聚合
+### 4.5 电子围栏（`MapCircle` / `MapPolygon`）与原生聚合（`onClusterTap`）
+
+在 iOS 端配置 `clusterGroupId` 后自动启用原生 `MKAnnotationView` 聚合；点击聚合气泡时，插件会自动放大以展开成员标点；当多个标点完全同坐标或已达最大缩放级别无法继续散开时，触发 `onClusterTap(markerIds)` 交由业务层弹出列表选择：
 
 ```dart
 UniversalMapView(
@@ -289,10 +347,13 @@ UniversalMapView(
       clusterGroupId: 'nearby_orders', // iOS 自动启用原生 MKAnnotationView 聚合
     ),
   },
+  onClusterTap: (markerIds) {
+    debugPrint('同坐标/最大缩放聚合点击，成员 ID: $markerIds');
+  },
 );
 ```
 
-### 4.5 能力探测与一键降级
+### 4.6 能力探测与一键降级
 
 不要在业务层写 `if (Platform.isIOS)`，统一通过 `controller.capabilities` 按能力渲染控件：
 
@@ -327,7 +388,7 @@ Row(
 | 属性 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `initialCameraPosition` | `CameraPosition` | 必填 | 初始中心（WGS-84）、缩放级别与朝向 |
-| `controller` | `UniversalMapController?` | `null` | 相机控制与能力探测控制器 |
+| `controller` | `UniversalMapController?` | `null` | 相机控制、智能构图与能力探测控制器 |
 | `markers` | `Set<MapMarker>` | `{}` | 标注点集合（iOS 增量 Diff，忽略 `onTap`/`child` 变化） |
 | `polylines` | `Set<MapPolyline>` | `{}` | 路线折线集合（支持虚线与 48dp/pt 方向箭头） |
 | `circles` | `Set<MapCircle>` | `{}` | 圆形电子围栏集合 |
@@ -337,25 +398,39 @@ Row(
 | `isDark` | `bool` | `false` | 深色地图底图热同步（不强制跟随系统） |
 | `showTraffic` | `bool` | `false` | 实时路况开关（需 `capabilities.supportsTraffic`） |
 | `mapStyle` | `MapStyle` | `standard` | 标准底图 / 卫星影像 |
-| `attributionBottomInset` | `double` | `0.0` | 静态法律水印底边距（全屏抽屉合规避让用） |
+| `attributionBottomInset` | `double` | `0.0` | 静态法律水印安全底边距（与相机数学中心解耦，仅作合规避让） |
 | `tileSourceConfig` | `TileSourceConfig?` | 全局配置 | 瓦片源配置（支持响应式热切换） |
 | `enginePreference` | `MapEnginePreference?` | `auto` | 引擎路由策略（`auto` / `tileOnly`） |
+| `adapterOverride` | `MapSDKAdapter?` | `null` | 可选自定义适配器注入（单测或扩展第三方矢量引擎） |
 | `onCameraMove` | `CameraCallback?` | `null` | 拖动/缩放过程回调（带 `hasGesture`） |
-| `onCameraMoveEnd` | `CameraCallback?` | `null` | 真实停稳回调（带 `hasGesture`） |
+| `onCameraMoveEnd` | `CameraCallback?` | `null` | 真实停稳回调（双端统一去重合并，带 `hasGesture`） |
 | `onTap` | `TapCallback?` | `null` | 点击空白地图回调（WGS-84） |
-| `onMapReady` | `VoidCallback?` | `null` | 引擎视图与控制器就绪回调 |
+| `onClusterTap` | `ClusterTapCallback?` | `null` | 同坐标或最大缩放聚合无法继续展开时的成员 ID 列表回调 |
+| `onMapReady` | `VoidCallback?` | `null` | 视图非零布局 + 初始相机 + 控制器就绪回调（不阻塞网络瓦片） |
 
 ### `UniversalMapController` 方法
 
 | 方法 / 属性 | 说明 |
 | :--- | :--- |
-| `moveCamera({target, zoom, resetRotation, animated, topOverlayHeight, bottomOverlayHeight})` | 移动相机并按上下遮挡区视觉居中（未就绪自动缓冲重放） |
+| `moveCamera({target, zoom, resetRotation, animated, topOverlayHeight, bottomOverlayHeight})` | 移动相机并按上下遮挡区视觉居中（未就绪自动缓冲重放；瓦片端支持 260ms 可打断平滑过渡） |
 | `fitBounds({points, padding, maxZoom, resetRotation, animated})` | 框选多点；空点安全忽略，单点自动降级 `moveCamera` |
-| `resetNorth({animated})` | 恢复 0° 正北朝向 |
+| `frameScene({viewportSize, topObstruction, bottomObstruction, polylines, weightedPolylines, markers, weightedMarkers, obstacles, minStageHeight, minContextSpanMeters, animated})` | 感知型智能场景构图，一次性求解最优 `(targetCenter, targetZoom)` 并驱动相机，返回 `MapFramingSolution?` |
+| `resolveViewportBounds({viewportSize, fallbackCenter, fallbackZoom, bufferRatio})` | 读取当前屏幕 WGS-84 可视边界（优先真实角点反投，未挂载自动退回估算） |
+| `resetNorth({animated})` | 恢复 0° 正北朝向（瓦片端支持 260ms 可打断平滑过渡） |
 | `pointToLatLng(Offset localPoint)` | 将相对地图左上角的局部逻辑坐标（dp/pt）转为 WGS-84 |
 | `capabilities` | 只读 `MapCapabilities` 能力快照 |
 | `isAttached` | 是否已绑定活跃底层引擎 |
 | `dispose()` | 释放控制器及关联资源 |
+
+### `MapCameraFramingSolver` 与 `MapViewportBounds`
+
+| 类 / 方法 | 说明 |
+| :--- | :--- |
+| `MapCameraFramingSolver.solve(...)` | 纯数学求解最优 `(targetCenter, targetZoom)` 与安全内容框 `safeContentRect` |
+| `MapCameraFramingSolver.evaluateFocus({approachOrigin, primaryNodes})` | 评估外部起点与主体路线跨度失衡，返回 `MapRouteFocusEvaluation` |
+| `MapCameraFramingSolver.projectToWorldZ0` / `unprojectFromWorldZ0` / `projectToScreen` | Web Mercator 正/反向投影与屏幕像素投影工具 |
+| `MapViewportBounds.estimateFromCamera({center, zoom, viewportSize})` | 无引擎挂载时基于相机参数估算可视经纬度矩形 |
+| `MapViewportBounds.expandedBy(ratio)` / `contains(lat, lng)` / `containsLatLng(point)` | 缓冲区扩展与点位包含判断 |
 
 ### `CoordTransform` 静态工具
 
