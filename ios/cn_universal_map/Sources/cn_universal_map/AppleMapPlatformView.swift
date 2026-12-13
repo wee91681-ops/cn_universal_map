@@ -40,6 +40,10 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     private var isDisposed = false
     private var hasValidLayout = false
     private var pendingCameraAction: (() -> Void)?
+    private var lastProgrammaticCameraAction: (() -> Void)?
+    private var lastProgrammaticRequestedZoom: Double?
+    private var coldStartRecoveryCount = 0
+    private var coldStartRecoveryWorkItem: DispatchWorkItem?
 
     /// 持久化图层与路况状态，确保 iOS 16+ `MKMapConfiguration` 热切换原子一致。
     private var currentMapStyle: String = "standard"
@@ -193,7 +197,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             let zoom = (args["initialZoom"] as? NSNumber)?.doubleValue ?? 15.0
             let initialBearing = (args["initialBearing"] as? NSNumber)?.doubleValue ?? 0.0
             let coord = CLLocationCoordinate2D(latitude: lat, longitude: lng)
-            enqueueOrRunCameraAction { [weak self] in
+            let initialAction: () -> Void = { [weak self] in
                 guard let self = self else { return }
                 self.performProgrammaticMove {
                     AppleMapCameraHelper.moveCamera(
@@ -208,7 +212,35 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     )
                 }
             }
+            lastProgrammaticCameraAction = initialAction
+            lastProgrammaticRequestedZoom = zoom
+            enqueueOrRunCameraAction(initialAction)
         }
+    }
+
+    private func scheduleColdStartZoomRecoveryIfNeeded() {
+        coldStartRecoveryWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.recoverColdStartWorldZoomIfNeeded()
+        }
+        coldStartRecoveryWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: item)
+    }
+
+    private func recoverColdStartWorldZoomIfNeeded() {
+        guard !isDisposed,
+              hasValidLayout,
+              containerView.window != nil,
+              lastUserTouchTimestamp == 0,
+              coldStartRecoveryCount < 2,
+              let requestedZoom = lastProgrammaticRequestedZoom,
+              requestedZoom >= 8.0,
+              AppleMapCameraHelper.currentZoom(for: mapView) < 5.5,
+              let recovery = lastProgrammaticCameraAction else {
+            return
+        }
+        coldStartRecoveryCount += 1
+        recovery()
     }
 
     private func handleValidLayout() {
@@ -239,6 +271,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     self.pendingCameraAction = nil
                     pending()
                 }
+                self.scheduleColdStartZoomRecoveryIfNeeded()
             }
             return
         }
@@ -289,7 +322,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             let bottomOverlay = (args["bottomOverlayHeight"] as? NSNumber)?.doubleValue ?? 0.0
             let coord = CLLocationCoordinate2D(latitude: lat, longitude: lng)
 
-            enqueueOrRunCameraAction { [weak self] in
+            let moveAction: () -> Void = { [weak self] in
                 guard let self = self else { return }
                 self.performProgrammaticMove {
                     AppleMapCameraHelper.moveCamera(
@@ -303,9 +336,16 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     )
                 }
             }
+            if let explicitZoom = zoom, explicitZoom >= 8.0, lastUserTouchTimestamp == 0 {
+                lastProgrammaticCameraAction = moveAction
+                lastProgrammaticRequestedZoom = explicitZoom
+            }
+            enqueueOrRunCameraAction(moveAction)
             result(nil)
 
         case "camera#fitBounds":
+            lastProgrammaticCameraAction = nil
+            lastProgrammaticRequestedZoom = nil
             let rawPoints = args["points"] as? [[String: Any]] ?? []
             var coords: [CLLocationCoordinate2D] = []
             coords.reserveCapacity(rawPoints.count)
@@ -467,7 +507,11 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         isDisposed = true
         trailingMoveWorkItem?.cancel()
         trailingMoveWorkItem = nil
+        coldStartRecoveryWorkItem?.cancel()
+        coldStartRecoveryWorkItem = nil
         pendingCameraAction = nil
+        lastProgrammaticCameraAction = nil
+        lastProgrammaticRequestedZoom = nil
         containerView.onValidLayout = nil
         channel.setMethodCallHandler(nil)
         if let tap = tapGesture {
@@ -509,6 +553,8 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             currentView = v.superview
         }
         lastUserTouchTimestamp = CACurrentMediaTime()
+        coldStartRecoveryWorkItem?.cancel()
+        coldStartRecoveryWorkItem = nil
         return true
     }
 
@@ -571,6 +617,18 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         }
         if programmaticTransitionDepth == 0 {
             lastCameraMoveHasGesture = false
+        }
+
+        // 若冷启动阶段 MapKit 内部复位到中国/世界级视野（zoom < 5.5）且用户从未触碰地图，自动补发一次初始定位
+        if !effectiveHasGesture,
+           lastUserTouchTimestamp == 0,
+           coldStartRecoveryCount < 2,
+           let requestedZoom = lastProgrammaticRequestedZoom,
+           requestedZoom >= 8.0,
+           AppleMapCameraHelper.currentZoom(for: mapView) < 5.5 {
+            DispatchQueue.main.async { [weak self] in
+                self?.recoverColdStartWorldZoomIfNeeded()
+            }
         }
 
         let payload = currentCameraPayload(hasGesture: effectiveHasGesture)
