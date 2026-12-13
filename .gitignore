@@ -1,0 +1,23 @@
+# Flutter / Dart
+.dart_tool/
+.packages
+build/
+pubspec.lock
+doc/api/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# iOS / macOS
+.DS_Store
+ios/Pods/
+ios/.symlinks/
+example/ios/Pods/
+example/ios/Flutter/ephemeral/
+
+# Android
+android/.gradle/
+android/local.properties
+example/android/.gradle/

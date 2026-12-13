@@ -1,0 +1,151 @@
+import 'package:cn_universal_map/cn_universal_map.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _FakeBackend implements MapControllerBackend {
+  final List<String> calls = <String>[];
+  LatLng? lastMoveTarget;
+  double? lastMoveZoom;
+  double? lastTopOverlay;
+  double? lastBottomOverlay;
+  List<LatLng>? lastFitPoints;
+  EdgeInsets? lastFitPadding;
+  double? lastFitMaxZoom;
+  bool disposed = false;
+
+  @override
+  MapCapabilities get capabilities => MapCapabilities.appleMapKit;
+
+  @override
+  Future<void> moveCamera({
+    required LatLng target,
+    double? zoom,
+    bool resetRotation = true,
+    bool animated = true,
+    double bottomOverlayHeight = 0,
+    double topOverlayHeight = 0,
+  }) async {
+    calls.add('moveCamera');
+    lastMoveTarget = target;
+    lastMoveZoom = zoom;
+    lastTopOverlay = topOverlayHeight;
+    lastBottomOverlay = bottomOverlayHeight;
+  }
+
+  @override
+  Future<void> fitBounds({
+    required List<LatLng> points,
+    EdgeInsets padding = const EdgeInsets.all(48),
+    double maxZoom = 16.0,
+    bool resetRotation = true,
+    bool animated = true,
+  }) async {
+    calls.add('fitBounds');
+    lastFitPoints = points;
+    lastFitPadding = padding;
+    lastFitMaxZoom = maxZoom;
+  }
+
+  @override
+  Future<void> resetNorth({bool animated = true}) async {
+    calls.add('resetNorth');
+  }
+
+  @override
+  Future<LatLng?> pointToLatLng(Offset localPoint) async {
+    calls.add('pointToLatLng');
+    return LatLng(30.0 + localPoint.dy * 0.001, 104.0 + localPoint.dx * 0.001);
+  }
+
+  @override
+  void dispose() {
+    disposed = true;
+  }
+}
+
+void main() {
+  group('UniversalMapController 行为与未就绪指令队列测试', () {
+    test('未 attachBackend 前调用的相机指令在就绪后自动重放（保留最新一条）', () async {
+      final controller = UniversalMapController();
+      expect(controller.isAttached, isFalse);
+
+      // 首帧连续下发两条，仅重放最后一条
+      final first = controller.moveCamera(
+        target: const LatLng(30.1, 104.1),
+        zoom: 12.0,
+      );
+      final second = controller.moveCamera(
+        target: const LatLng(30.9768, 104.2824),
+        zoom: 15.5,
+        topOverlayHeight: 80,
+        bottomOverlayHeight: 320,
+      );
+
+      final backend = _FakeBackend();
+      controller.attachBackend(backend);
+      await Future.wait([first, second]);
+
+      expect(controller.isAttached, isTrue);
+      expect(controller.capabilities, equals(MapCapabilities.appleMapKit));
+      expect(backend.calls, equals(['moveCamera']));
+      expect(backend.lastMoveTarget, equals(const LatLng(30.9768, 104.2824)));
+      expect(backend.lastMoveZoom, equals(15.5));
+      expect(backend.lastTopOverlay, equals(80));
+      expect(backend.lastBottomOverlay, equals(320));
+
+      controller.dispose();
+      expect(backend.disposed, isTrue);
+    });
+
+    test('fitBounds 空点保护、单点降级 moveCamera 与多点透传', () async {
+      final controller = UniversalMapController();
+      final backend = _FakeBackend();
+      controller.attachBackend(backend);
+
+      // 1. 空点安全忽略
+      await controller.fitBounds(points: const []);
+      expect(backend.calls, isEmpty);
+
+      // 2. 单点降级为 moveCamera(zoom: min(15, maxZoom)) 并继承上下内边距
+      await controller.fitBounds(
+        points: const [LatLng(30.6586, 104.0648)],
+        padding: const EdgeInsets.fromLTRB(40, 96, 40, 300),
+        maxZoom: 16.0,
+      );
+      expect(backend.calls, equals(['moveCamera']));
+      expect(backend.lastMoveTarget, equals(const LatLng(30.6586, 104.0648)));
+      expect(backend.lastMoveZoom, equals(15.0));
+      expect(backend.lastTopOverlay, equals(96));
+      expect(backend.lastBottomOverlay, equals(300));
+
+      // 3. 多点正常走 fitBounds
+      const multi = [LatLng(30.65, 104.05), LatLng(30.67, 104.08)];
+      await controller.fitBounds(
+        points: multi,
+        padding: const EdgeInsets.all(50),
+        maxZoom: 15.8,
+      );
+      expect(backend.calls, equals(['moveCamera', 'fitBounds']));
+      expect(backend.lastFitPoints, equals(multi));
+      expect(backend.lastFitMaxZoom, equals(15.8));
+
+      // 4. pointToLatLng 透传
+      final coord = await controller.pointToLatLng(const Offset(10, 20));
+      expect(coord, equals(const LatLng(30.02, 104.01)));
+
+      controller.dispose();
+    });
+
+    test('dispose 后静默忽略新调用且安全释放挂起 Completer', () async {
+      final controller = UniversalMapController();
+      final pendingFuture = controller.resetNorth();
+      controller.dispose();
+      await pendingFuture; // 不应永久挂起
+
+      final lateBackend = _FakeBackend();
+      controller.attachBackend(lateBackend);
+      expect(lateBackend.disposed, isTrue);
+      expect(await controller.pointToLatLng(Offset.zero), isNull);
+    });
+  });
+}

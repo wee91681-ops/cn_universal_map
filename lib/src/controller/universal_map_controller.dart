@@ -1,0 +1,193 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+
+import '../types/map_capabilities.dart';
+import '../types/map_types.dart';
+import 'map_controller_backend.dart';
+
+/// 跨端统一地图控制器。
+///
+/// 核心职责：
+/// 1. 屏蔽底层引擎差异（Apple MapKit / flutter_map / 未来商业矢量 SDK）。
+/// 2. 解决原生 `PlatformView` 异步创建竞态：在底层后端尚未 `attachBackend` 前，
+///    将最新的相机控制指令暂存在单槽缓冲队列中，待原生通道就绪瞬间自动重放，
+///    确保首帧 `addPostFrameCallback` 中的 `moveCamera` / `fitBounds` 绝不静默丢失。
+class UniversalMapController {
+  MapControllerBackend? _backend;
+  bool _isDisposed = false;
+
+  /// 仅保留最新一条未执行的相机指令（避免首帧连续触发堆积旧位移）。
+  Future<void> Function(MapControllerBackend backend)? _pendingCameraCommand;
+  Completer<void>? _pendingCommandCompleter;
+
+  /// 控制器是否已绑定到底层活跃引擎。
+  bool get isAttached => _backend != null && !_isDisposed;
+
+  /// 当前运行引擎能力快照（未绑定前默认返回保守瓦片能力）。
+  MapCapabilities get capabilities =>
+      _backend?.capabilities ?? MapCapabilities.tileEngine();
+
+  /// 由适配器在视图初始化/PlatformView 就绪后挂载后端。
+  void attachBackend(MapControllerBackend backend) {
+    if (_isDisposed) {
+      backend.dispose();
+      return;
+    }
+    _backend = backend;
+
+    final pending = _pendingCameraCommand;
+    final completer = _pendingCommandCompleter;
+    _pendingCameraCommand = null;
+    _pendingCommandCompleter = null;
+
+    if (pending != null) {
+      unawaited(
+        pending(backend).then(
+          (_) {
+            if (completer != null && !completer.isCompleted) {
+              completer.complete();
+            }
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (completer != null && !completer.isCompleted) {
+              completer.completeError(error, stackTrace);
+            }
+          },
+        ),
+      );
+    }
+  }
+
+  /// 适配器销毁时解绑自身（防止卸载旧视图误解绑新视图后端）。
+  void detachBackend(MapControllerBackend backend) {
+    if (identical(_backend, backend)) {
+      _backend = null;
+    }
+  }
+
+  /// 移动地图至目标 WGS-84 坐标，并按上下遮挡高度将目标视觉居中到可视区域正中。
+  Future<void> moveCamera({
+    required LatLng target,
+    double? zoom,
+    bool resetRotation = true,
+    bool animated = true,
+    double bottomOverlayHeight = 0,
+    double topOverlayHeight = 0,
+  }) {
+    if (_isDisposed) return Future<void>.value();
+    final backend = _backend;
+    if (backend != null) {
+      return backend.moveCamera(
+        target: target,
+        zoom: zoom,
+        resetRotation: resetRotation,
+        animated: animated,
+        bottomOverlayHeight: bottomOverlayHeight,
+        topOverlayHeight: topOverlayHeight,
+      );
+    }
+    return _enqueueCameraCommand(
+      (b) => b.moveCamera(
+        target: target,
+        zoom: zoom,
+        resetRotation: resetRotation,
+        animated: animated,
+        bottomOverlayHeight: bottomOverlayHeight,
+        topOverlayHeight: topOverlayHeight,
+      ),
+    );
+  }
+
+  /// 自动缩放视角完整框选所有 WGS-84 点位。
+  ///
+  /// - 空点列表：安全忽略。
+  /// - 单点列表：自动降级为 `moveCamera(target: points.first, zoom: min(15.0, maxZoom))` 并继承上下边距视觉居中。
+  Future<void> fitBounds({
+    required List<LatLng> points,
+    EdgeInsets padding = const EdgeInsets.all(48),
+    double maxZoom = 16.0,
+    bool resetRotation = true,
+    bool animated = true,
+  }) {
+    if (_isDisposed || points.isEmpty) return Future<void>.value();
+
+    if (points.length == 1) {
+      return moveCamera(
+        target: points.first,
+        zoom: maxZoom < 15.0 ? maxZoom : 15.0,
+        resetRotation: resetRotation,
+        animated: animated,
+        topOverlayHeight: padding.top,
+        bottomOverlayHeight: padding.bottom,
+      );
+    }
+
+    final snapshot = List<LatLng>.unmodifiable(points);
+    final backend = _backend;
+    if (backend != null) {
+      return backend.fitBounds(
+        points: snapshot,
+        padding: padding,
+        maxZoom: maxZoom,
+        resetRotation: resetRotation,
+        animated: animated,
+      );
+    }
+    return _enqueueCameraCommand(
+      (b) => b.fitBounds(
+        points: snapshot,
+        padding: padding,
+        maxZoom: maxZoom,
+        resetRotation: resetRotation,
+        animated: animated,
+      ),
+    );
+  }
+
+  /// 恢复地图上北下南（0°）正北朝向。
+  Future<void> resetNorth({bool animated = true}) {
+    if (_isDisposed) return Future<void>.value();
+    final backend = _backend;
+    if (backend != null) {
+      return backend.resetNorth(animated: animated);
+    }
+    return _enqueueCameraCommand((b) => b.resetNorth(animated: animated));
+  }
+
+  /// 将相对于 `UniversalMapView` 左上角的局部逻辑坐标（dp/pt）转为 WGS-84 经纬度。
+  Future<LatLng?> pointToLatLng(Offset localPoint) {
+    if (_isDisposed) return Future<LatLng?>.value(null);
+    final backend = _backend;
+    if (backend == null) return Future<LatLng?>.value(null);
+    return backend.pointToLatLng(localPoint);
+  }
+
+  Future<void> _enqueueCameraCommand(
+    Future<void> Function(MapControllerBackend backend) command,
+  ) {
+    // 若先前已有挂起指令，直接让其安全完成，避免旧调用者永久挂起。
+    final previousCompleter = _pendingCommandCompleter;
+    if (previousCompleter != null && !previousCompleter.isCompleted) {
+      previousCompleter.complete();
+    }
+    final completer = Completer<void>();
+    _pendingCameraCommand = command;
+    _pendingCommandCompleter = completer;
+    return completer.future;
+  }
+
+  /// 释放控制器及关联后端。
+  void dispose() {
+    if (_isDisposed) return;
+    _isDisposed = true;
+    final completer = _pendingCommandCompleter;
+    _pendingCameraCommand = null;
+    _pendingCommandCompleter = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+    _backend?.dispose();
+    _backend = null;
+  }
+}

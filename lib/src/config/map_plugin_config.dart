@@ -1,0 +1,169 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+import 'package:flutter_map/flutter_map.dart' show TileProvider;
+
+/// 地图引擎偏好设置。
+enum MapEnginePreference {
+  /// 自动选择最优引擎：iOS -> AppleMapKit，Android / 其他 / 测试 -> TileMap。
+  auto,
+
+  /// 强制降级使用纯 Dart 瓦片引擎（排障、灰度回退或单元测试）。
+  tileOnly,
+}
+
+/// 瓦片底图所属坐标系。
+enum TileCoordSystem {
+  wgs84,
+  gcj02,
+  bd09,
+}
+
+/// 预留给未来 Android 商业原生矢量 SDK（高德/腾讯/MapLibre）的渲染载体模式。
+enum AndroidMapSurfaceMode {
+  /// TextureView 模式：与半屏抽屉、折叠屏兼容更好，无穿透黑块。
+  textureView,
+
+  /// SurfaceView 模式：性能极限更高，但需宿主注意叠层避让。
+  surfaceView,
+}
+
+/// 插件日志级别。
+enum MapLogLevel { debug, info, warning, error }
+
+/// 可选外部日志回调（彻底解耦宿主日志单例）。
+typedef MapLogCallback = void Function(
+  MapLogLevel level,
+  String message, [
+  Object? error,
+  StackTrace? stackTrace,
+]);
+
+/// 预留给未来多端商业 SDK 的密钥配置。
+@immutable
+class MapApiKeys {
+  final String? amapAndroidKey;
+  final String? amapIosKey;
+  final String? tencentAndroidKey;
+  final String? tencentIosKey;
+
+  const MapApiKeys({
+    this.amapAndroidKey,
+    this.amapIosKey,
+    this.tencentAndroidKey,
+    this.tencentIosKey,
+  });
+}
+
+/// 瓦片底图源配置（支持响应式热更新）。
+@immutable
+class TileSourceConfig {
+  /// 标准底图瓦片 URL 模板。
+  final String baseUrlTemplate;
+
+  /// 可选注记层瓦片 URL 模板（例如天地图 `cva_w`）。
+  final String? annotationUrlTemplate;
+
+  /// 可选卫星影像底图瓦片 URL 模板（配置后 `MapCapabilities.supportsSatellite` 为 `true`）。
+  final String? satelliteUrlTemplate;
+
+  /// 子域名列表（如天地图 `['0'..'7']`）。
+  final List<String> subdomains;
+
+  /// 底图瓦片所使用的坐标系。
+  final TileCoordSystem coordSystem;
+
+  /// User-Agent 包名标识。
+  final String userAgentPackageName;
+
+  /// 自定义 HTTP 请求头（如 Referer / User-Agent）。
+  final Map<String, String> headers;
+
+  /// 可选外部离线缓存管理器（不传时按需使用默认内存/磁盘缓存）。
+  final BaseCacheManager? cacheManager;
+
+  /// 可选自定义 `TileProvider`（便于宿主或测试完全接管瓦片加载）。
+  final TileProvider? tileProviderOverride;
+
+  const TileSourceConfig({
+    required this.baseUrlTemplate,
+    this.annotationUrlTemplate,
+    this.satelliteUrlTemplate,
+    this.subdomains = const [],
+    this.coordSystem = TileCoordSystem.gcj02,
+    this.userAgentPackageName = 'cn.universal.map',
+    this.headers = const {},
+    this.cacheManager,
+    this.tileProviderOverride,
+  });
+
+  /// 默认高德标准栅格瓦片配置（GCJ-02）。
+  factory TileSourceConfig.amapDefault({
+    String userAgentPackageName = 'cn.universal.map',
+    Map<String, String> headers = const {},
+    BaseCacheManager? cacheManager,
+    TileProvider? tileProviderOverride,
+  }) {
+    return TileSourceConfig(
+      baseUrlTemplate:
+          'https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=7&x={x}&y={y}&z={z}',
+      coordSystem: TileCoordSystem.gcj02,
+      userAgentPackageName: userAgentPackageName,
+      headers: headers,
+      cacheManager: cacheManager,
+      tileProviderOverride: tileProviderOverride,
+    );
+  }
+
+  bool get supportsSatellite =>
+      satelliteUrlTemplate != null && satelliteUrlTemplate!.isNotEmpty;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TileSourceConfig &&
+        other.baseUrlTemplate == baseUrlTemplate &&
+        other.annotationUrlTemplate == annotationUrlTemplate &&
+        other.satelliteUrlTemplate == satelliteUrlTemplate &&
+        listEquals(other.subdomains, subdomains) &&
+        other.coordSystem == coordSystem &&
+        other.userAgentPackageName == userAgentPackageName &&
+        mapEquals(other.headers, headers) &&
+        identical(other.cacheManager, cacheManager) &&
+        identical(other.tileProviderOverride, tileProviderOverride);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        baseUrlTemplate,
+        annotationUrlTemplate,
+        satelliteUrlTemplate,
+        Object.hashAll(subdomains),
+        coordSystem,
+        userAgentPackageName,
+        Object.hashAll(headers.entries.map((e) => Object.hash(e.key, e.value))),
+        identityHashCode(cacheManager),
+        identityHashCode(tileProviderOverride),
+      );
+}
+
+/// 插件全局配置。
+@immutable
+class MapPluginConfig {
+  final MapEnginePreference enginePreference;
+  final TileSourceConfig? defaultTileSource;
+  final AndroidMapSurfaceMode androidSurfaceMode;
+  final MapApiKeys apiKeys;
+  final MapLogCallback? logger;
+
+  /// 是否在 Debug 模式检测异常坐标（如 `(0, 0)` 或越界）并输出告警。
+  final bool enableDebugCoordGuard;
+
+  const MapPluginConfig({
+    this.enginePreference = MapEnginePreference.auto,
+    this.defaultTileSource,
+    this.androidSurfaceMode = AndroidMapSurfaceMode.textureView,
+    this.apiKeys = const MapApiKeys(),
+    this.logger,
+    this.enableDebugCoordGuard = true,
+  });
+}

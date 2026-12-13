@@ -1,0 +1,72 @@
+import 'package:flutter/foundation.dart';
+
+import 'config/map_plugin_config.dart';
+
+/// `cn_universal_map` 插件全局配置与隐私合规门面。
+///
+/// 用于在 App 启动阶段集中注入全局配置，以及向未来接入的国内商业原生 SDK
+/// （高德/腾讯地图）统一同步《隐私政策》展示与用户同意状态。
+class CnUniversalMap {
+  CnUniversalMap._();
+
+  static bool _privacyShown = false;
+  static bool _privacyAgreed = false;
+  static MapPluginConfig _config = const MapPluginConfig();
+
+  /// 当前全局配置。
+  static MapPluginConfig get config => _config;
+
+  /// 是否已向用户展示隐私政策。
+  static bool get isPrivacyShown => _privacyShown;
+
+  /// 用户是否已同意隐私政策。
+  static bool get isPrivacyAgreed => _privacyShown && _privacyAgreed;
+
+  /// 配置插件全局默认参数（日志回调、默认瓦片源、降级策略、API Key 等）。
+  static void configure(MapPluginConfig config) {
+    _config = config;
+  }
+
+  /// 同步国内个保法隐私合规状态。
+  ///
+  /// 一期（Apple MapKit / flutter_map 瓦片）仅记录合规状态；
+  /// 后续 Android 接入高德/腾讯原生 SDK 时将由此入口前置驱动原生合规接口。
+  static Future<void> setPrivacyAgreed({
+    required bool isShow,
+    required bool isAgreed,
+  }) async {
+    _privacyShown = isShow;
+    _privacyAgreed = isAgreed;
+    log(
+      MapLogLevel.info,
+      '[CnUniversalMap] 隐私合规状态已同步: isShow=$isShow, isAgreed=$isAgreed',
+    );
+  }
+
+  /// 内部统一日志入口（优先走宿主注入回调，Debug 模式回退 `debugPrint`）。
+  static void log(
+    MapLogLevel level,
+    String message, [
+    Object? error,
+    StackTrace? stackTrace,
+  ]) {
+    final callback = _config.logger;
+    if (callback != null) {
+      callback(level, message, error, stackTrace);
+      return;
+    }
+    if (kDebugMode && level != MapLogLevel.debug) {
+      debugPrint(
+        error != null ? '$message | error=$error' : message,
+      );
+    }
+  }
+
+  /// 仅供单元测试重置静态状态。
+  @visibleForTesting
+  static void resetForTesting() {
+    _privacyShown = false;
+    _privacyAgreed = false;
+    _config = const MapPluginConfig();
+  }
+}

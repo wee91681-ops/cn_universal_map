@@ -1,0 +1,21 @@
+name: cn_universal_map_example
+description: cn_universal_map 真机验证示例应用（深浅色热切、抽屉手势、方向箭头路线、围栏与动态气泡）。
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cn_universal_map:
+    path: ../
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

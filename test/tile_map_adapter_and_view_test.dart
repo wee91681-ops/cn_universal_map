@@ -1,0 +1,250 @@
+import 'dart:typed_data';
+
+import 'package:cn_universal_map/cn_universal_map.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_map/flutter_map.dart' as fmap;
+import 'package:flutter_test/flutter_test.dart';
+
+/// 1x1 透明 PNG，避免 Widget 测试发起真实网络瓦片请求。
+final Uint8List _transparentPng = Uint8List.fromList(<int>[
+  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+  0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+  0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+]);
+
+class _MemoryTestTileProvider extends fmap.TileProvider {
+  int disposeCallCount = 0;
+
+  @override
+  ImageProvider getImage(
+    fmap.TileCoordinates coordinates,
+    fmap.TileLayer options,
+  ) {
+    return MemoryImage(_transparentPng);
+  }
+
+  @override
+  void dispose() {
+    disposeCallCount++;
+    super.dispose();
+  }
+}
+
+void main() {
+  tearDown(CnUniversalMap.resetForTesting);
+
+  group('MapMarker 锚点转换、隐私门面、动态气泡与 TileMapAdapter 集成测试', () {
+    test('anchorToFlutterMapAlignment 符号严格对齐底部针尖与中心点', () {
+      expect(
+        MapMarker.anchorToFlutterMapAlignment(const Offset(0.5, 1.0)),
+        equals(Alignment.topCenter),
+      );
+      expect(
+        MapMarker.anchorToFlutterMapAlignment(const Offset(0.5, 0.5)),
+        equals(Alignment.center),
+      );
+      expect(
+        MapMarker.anchorToFlutterMapAlignment(const Offset(0.0, 0.0)),
+        equals(Alignment.bottomRight),
+      );
+    });
+
+    test('MapSDKFactory 在测试环境自动走纯 Dart TileMapAdapter，且支持 tileOnly 降级', () {
+      final inTestAdapter = MapSDKFactory.create(
+        platformOverride: TargetPlatform.iOS,
+      );
+      expect(inTestAdapter, isA<TileMapAdapter>());
+
+      final iosProdAdapter = MapSDKFactory.create(
+        platformOverride: TargetPlatform.iOS,
+        isTestOverride: false,
+      );
+      expect(iosProdAdapter, isA<AppleMapAdapter>());
+
+      final iosFallbackAdapter = MapSDKFactory.create(
+        enginePreference: MapEnginePreference.tileOnly,
+        platformOverride: TargetPlatform.iOS,
+        isTestOverride: false,
+      );
+      expect(iosFallbackAdapter, isA<TileMapAdapter>());
+    });
+
+    test('CnUniversalMap 全局隐私合规门面状态流转正确', () async {
+      expect(CnUniversalMap.isPrivacyAgreed, isFalse);
+      await CnUniversalMap.setPrivacyAgreed(isShow: true, isAgreed: false);
+      expect(CnUniversalMap.isPrivacyShown, isTrue);
+      expect(CnUniversalMap.isPrivacyAgreed, isFalse);
+
+      await CnUniversalMap.setPrivacyAgreed(isShow: true, isAgreed: true);
+      expect(CnUniversalMap.isPrivacyAgreed, isTrue);
+    });
+
+    testWidgets('UniversalMapView 在无原生环境下渲染瓦片层、深色滤镜、箭头折线、围栏与内置蓝点',
+        (WidgetTester tester) async {
+      final controller = UniversalMapController();
+      var readyCalled = false;
+      final spyProvider = _MemoryTestTileProvider();
+
+      final tileConfigWithoutSat = TileSourceConfig(
+        baseUrlTemplate: 'https://tiles.example.com/{z}/{x}/{y}.png',
+        annotationUrlTemplate: 'https://anno.example.com/{z}/{x}/{y}.png',
+        coordSystem: TileCoordSystem.wgs84,
+        tileProviderOverride: spyProvider,
+      );
+
+      final tileConfig = TileSourceConfig(
+        baseUrlTemplate: 'https://tiles.example.com/{z}/{x}/{y}.png',
+        annotationUrlTemplate: 'https://anno.example.com/{z}/{x}/{y}.png',
+        satelliteUrlTemplate: 'https://sat.example.com/{z}/{x}/{y}.png',
+        coordSystem: TileCoordSystem.wgs84,
+        tileProviderOverride: spyProvider,
+      );
+
+      // 先挂载无卫星源配置，验证 onMapReady 首帧触发且 supportsSatellite 为 false
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SizedBox(
+            width: 390,
+            height: 844,
+            child: UniversalMapView(
+              controller: controller,
+              tileSourceConfig: tileConfigWithoutSat,
+              initialCameraPosition: const CameraPosition(
+                target: LatLng(30.6586, 104.0648),
+                zoom: 14.0,
+              ),
+              onMapReady: () => readyCalled = true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(readyCalled, isTrue);
+      expect(controller.capabilities.supportsSatellite, isFalse);
+
+      // 热更新为带卫星源与双图层（底图+注记）配置，验证 supportsSatellite 动态变为 true
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SizedBox(
+            width: 390,
+            height: 844,
+            child: UniversalMapView(
+              controller: controller,
+              tileSourceConfig: tileConfig,
+              initialCameraPosition: const CameraPosition(
+                target: LatLng(30.6586, 104.0648),
+                zoom: 14.0,
+              ),
+              isDark: true,
+              myLocationEnabled: true,
+              myLocationOverride: const LatLng(30.6586, 104.0648),
+              markers: const {
+                MapMarker(
+                  id: 'start',
+                  position: LatLng(30.6600, 104.0620),
+                ),
+              },
+              polylines: const {
+                MapPolyline(
+                  id: 'route',
+                  points: [
+                    LatLng(30.6600, 104.0620),
+                    LatLng(30.6550, 104.0700),
+                  ],
+                  showDirectionArrows: true,
+                ),
+              },
+              circles: const {
+                MapCircle(
+                  id: 'c1',
+                  center: LatLng(30.6586, 104.0648),
+                  radiusMeters: 300,
+                ),
+              },
+              polygons: const {
+                MapPolygon(
+                  id: 'p1',
+                  points: [
+                    LatLng(30.66, 104.06),
+                    LatLng(30.66, 104.07),
+                    LatLng(30.65, 104.07),
+                  ],
+                ),
+              },
+              onMapReady: () => readyCalled = true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(readyCalled, isTrue);
+      expect(controller.isAttached, isTrue);
+      expect(controller.capabilities.engineName, equals('flutter_map_tile'));
+      expect(controller.capabilities.supportsSatellite, isTrue);
+      expect(find.byType(fmap.FlutterMap), findsOneWidget);
+      // 底图 + 注记层双层深色滤镜
+      expect(find.byType(ColorFiltered), findsNWidgets(2));
+
+      // 响应式切换至卫星图层 + 浅色模式
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SizedBox(
+            width: 390,
+            height: 844,
+            child: UniversalMapView(
+              controller: controller,
+              tileSourceConfig: tileConfig,
+              initialCameraPosition: const CameraPosition(
+                target: LatLng(30.6586, 104.0648),
+                zoom: 14.0,
+              ),
+              isDark: false,
+              mapStyle: MapStyle.satellite,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(ColorFiltered), findsNothing);
+      // 经历配置切换 + 标准/卫星图层切换后，外部注入的 spyProvider 绝不能被 TileLayer.dispose() 误关！
+      expect(spyProvider.disposeCallCount, equals(0));
+
+      await controller.moveCamera(
+        target: const LatLng(30.6620, 104.0680),
+        zoom: 15.0,
+        topOverlayHeight: 80,
+        bottomOverlayHeight: 300,
+      );
+      await controller.resetNorth();
+
+      controller.dispose();
+    });
+
+    testWidgets('MarkerIconGenerator 生成有效 PNG 字节并命中 LRU 缓存',
+        (WidgetTester tester) async {
+      await tester.runAsync(() async {
+        final generator = MarkerIconGenerator(maxEntries: 2);
+        final first = await generator.createTextBubble(text: '¥88');
+        expect(first.icon.isBytes, isTrue);
+        expect(first.icon.bytes, isNotNull);
+        expect(first.icon.bytes!.length, greaterThan(32));
+        expect(first.logicalSize.width, greaterThan(20));
+
+        final second = await generator.createTextBubble(text: '¥88');
+        expect(identical(first.icon.bytes, second.icon.bytes), isTrue);
+        expect(generator.cacheLength, equals(1));
+
+        await generator.createTextBubble(text: '¥99');
+        await generator.createTextBubble(text: '¥128');
+        expect(generator.cacheLength, equals(2));
+      });
+    });
+  });
+}

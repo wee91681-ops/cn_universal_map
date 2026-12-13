@@ -1,0 +1,29 @@
+name: cn_universal_map
+description: 跨端国内统一地图 Flutter 插件（iOS 原生 MapKit 120Hz 矢量 + Android 多源离线瓦片，统一 WGS-84 契约与 SwiftPM/CocoaPods 双轨打包）。
+version: 0.1.0
+homepage: https://github.com/wee91681-ops/cn_universal_map
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.41.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_cache_manager: ^3.4.1
+  flutter_map: ^8.2.2
+  latlong2: '>=0.9.1 <0.11.0'
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: cn.universal.map.cn_universal_map
+        pluginClass: CnUniversalMapPlugin
+      ios:
+        pluginClass: CnUniversalMapPlugin
