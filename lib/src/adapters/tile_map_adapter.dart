@@ -18,8 +18,9 @@ import 'map_sdk_adapter.dart';
 /// 基于 `flutter_map` v8+ 的跨端栅格/离线瓦片地图适配器。
 ///
 /// 核心特性：
-/// 1. 使用 `mapEventStream` 监听真实停稳事件（`MapEventMoveEnd` / `MapEventFlingAnimationEnd`
-///    / `MapEventRotateEnd` / `MapEventDoubleTapZoomEnd`），彻底移除顶层 300ms 硬防抖。
+/// 1. 使用 `mapEventStream` 监听真实停稳事件（`MapEventFlingAnimationEnd` / `MapEventFlingAnimationNotStarted`
+///    / `MapEventRotateEnd` / `MapEventDoubleTapZoomEnd` / `MapEventScrollWheelZoom`），
+///    并在同帧合并去重 + 编程式移图后补发 `onCameraMoveEnd(hasGesture: false)`，双端语义 100% 一致。
 /// 2. 支持带旋转角修正的 WebMercator 视觉居中偏移。
 /// 3. 内置按固定屏幕像素步长（48dp）裁剪绘制的方向箭头层与统一脉冲定位蓝点层。
 /// 4. 整层冷石板深色滤镜矩阵 + `TileSourceConfig` 响应式热更新。
@@ -48,6 +49,7 @@ class TileMapAdapter extends MapSDKAdapter {
     CameraCallback? onCameraMove,
     CameraCallback? onCameraMoveEnd,
     TapCallback? onTap,
+    ClusterTapCallback? onClusterTap,
     VoidCallback? onMapReady,
     bool myLocationEnabled = true,
     LatLng? myLocationOverride,
@@ -141,6 +143,8 @@ class _TileMapWidgetState extends State<_TileMapWidget> {
   String? _baseLayerProviderSignature;
   fmap.TileProvider? _annotationLayerTileProvider;
   String? _annotationLayerProviderSignature;
+  CameraPosition? _queuedMoveEndPosition;
+  bool _moveEndFlushScheduled = false;
 
   @override
   void initState() {
@@ -150,6 +154,7 @@ class _TileMapWidgetState extends State<_TileMapWidget> {
       mapController: _mapController,
       coordSystemGetter: () => widget.tileSourceConfig.coordSystem,
       supportsSatelliteGetter: () => widget.tileSourceConfig.supportsSatellite,
+      onProgrammaticMoveEnd: _emitProgrammaticCameraMoveEnd,
     );
     _baseLayerProviderSignature = _computeBaseSignature(
       widget.tileSourceConfig,
@@ -285,7 +290,42 @@ class _TileMapWidgetState extends State<_TileMapWidget> {
         event is fmap.MapEventRotateEnd ||
         event is fmap.MapEventDoubleTapZoomEnd ||
         event is fmap.MapEventScrollWheelZoom) {
-      widget.onCameraMoveEnd?.call(pos);
+      _scheduleCameraMoveEnd(pos);
+    }
+  }
+
+  /// 同帧微任务合并去重：避免双指旋转+拖拽同时松手（`MapEventRotateEnd` + `MapEventFlingAnimationNotStarted`）
+  /// 在同一帧重复派发 `onCameraMoveEnd`。
+  void _scheduleCameraMoveEnd(CameraPosition pos) {
+    _queuedMoveEndPosition = pos;
+    if (_moveEndFlushScheduled) return;
+    _moveEndFlushScheduled = true;
+    scheduleMicrotask(() {
+      _moveEndFlushScheduled = false;
+      final latest = _queuedMoveEndPosition;
+      _queuedMoveEndPosition = null;
+      if (mounted && latest != null) {
+        widget.onCameraMoveEnd?.call(latest);
+      }
+    });
+  }
+
+  /// 编程式移图（`moveCamera` / `fitBounds` / `resetNorth`）完成后补发 `onCameraMoveEnd(hasGesture: false)`，
+  /// 与 iOS `AppleMapPlatformView` 保持 100% 一致的停稳语义。
+  void _emitProgrammaticCameraMoveEnd() {
+    if (!mounted) return;
+    try {
+      final cam = _mapController.camera;
+      _scheduleCameraMoveEnd(
+        CameraPosition(
+          target: _fromDisplay(cam.center),
+          zoom: cam.zoom,
+          bearing: (-cam.rotation) % 360.0,
+          hasGesture: false,
+        ),
+      );
+    } catch (_) {
+      // 地图尚未完成首帧布局时安全忽略
     }
   }
 
@@ -644,12 +684,14 @@ class _TileMapControllerBackend implements MapControllerBackend {
   final fmap.MapController mapController;
   final TileCoordSystem Function() coordSystemGetter;
   final bool Function() supportsSatelliteGetter;
+  final VoidCallback? onProgrammaticMoveEnd;
   bool _disposed = false;
 
   _TileMapControllerBackend({
     required this.mapController,
     required this.coordSystemGetter,
     required this.supportsSatelliteGetter,
+    this.onProgrammaticMoveEnd,
   });
 
   @override
@@ -707,6 +749,7 @@ class _TileMapControllerBackend implements MapControllerBackend {
     } else {
       mapController.move(cameraCenter, targetZoom);
     }
+    onProgrammaticMoveEnd?.call();
   }
 
   @override
@@ -731,6 +774,7 @@ class _TileMapControllerBackend implements MapControllerBackend {
           maxZoom: maxZoom,
         ),
       );
+      onProgrammaticMoveEnd?.call();
     } catch (_) {
       await moveCamera(
         target: points.first,
@@ -745,6 +789,7 @@ class _TileMapControllerBackend implements MapControllerBackend {
   Future<void> resetNorth({bool animated = true}) async {
     if (_disposed) return;
     mapController.rotate(0.0);
+    onProgrammaticMoveEnd?.call();
   }
 
   @override

@@ -64,6 +64,7 @@ class AppleMapAdapter extends MapSDKAdapter {
     CameraCallback? onCameraMove,
     CameraCallback? onCameraMoveEnd,
     TapCallback? onTap,
+    ClusterTapCallback? onClusterTap,
     VoidCallback? onMapReady,
     bool myLocationEnabled = true,
     LatLng? myLocationOverride,
@@ -82,6 +83,7 @@ class AppleMapAdapter extends MapSDKAdapter {
       onCameraMove: onCameraMove,
       onCameraMoveEnd: onCameraMoveEnd,
       onTap: onTap,
+      onClusterTap: onClusterTap,
       onMapReady: onMapReady,
       myLocationEnabled: myLocationEnabled,
       showTraffic: showTraffic,
@@ -104,6 +106,7 @@ class _AppleMapPlatformWidget extends StatefulWidget {
   final CameraCallback? onCameraMove;
   final CameraCallback? onCameraMoveEnd;
   final TapCallback? onTap;
+  final ClusterTapCallback? onClusterTap;
   final VoidCallback? onMapReady;
   final bool myLocationEnabled;
   final bool showTraffic;
@@ -123,6 +126,7 @@ class _AppleMapPlatformWidget extends StatefulWidget {
     required this.onCameraMove,
     required this.onCameraMoveEnd,
     required this.onTap,
+    required this.onClusterTap,
     required this.onMapReady,
     required this.myLocationEnabled,
     required this.showTraffic,
@@ -587,6 +591,15 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
         final markerId = args['markerId'] as String?;
         if (markerId != null) {
           _markerTapHandlers[markerId]?.call();
+        }
+        return null;
+      case 'event#onClusterTap':
+        final rawIds = args['markerIds'];
+        if (rawIds is List) {
+          final markerIds = rawIds.whereType<String>().toList(growable: false);
+          if (markerIds.isNotEmpty) {
+            widget.onClusterTap?.call(markerIds);
+          }
         }
         return null;
       default:

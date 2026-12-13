@@ -22,6 +22,7 @@ class UniversalMapView extends StatefulWidget {
   final CameraCallback? onCameraMove;
   final CameraCallback? onCameraMoveEnd;
   final TapCallback? onTap;
+  final ClusterTapCallback? onClusterTap;
   final VoidCallback? onMapReady;
 
   /// 是否显示用户当前位置蓝点。
@@ -65,6 +66,7 @@ class UniversalMapView extends StatefulWidget {
     this.onCameraMove,
     this.onCameraMoveEnd,
     this.onTap,
+    this.onClusterTap,
     this.onMapReady,
     this.myLocationEnabled = true,
     this.myLocationOverride,
@@ -139,6 +141,7 @@ class _UniversalMapViewState extends State<UniversalMapView> {
       onCameraMove: widget.onCameraMove,
       onCameraMoveEnd: widget.onCameraMoveEnd,
       onTap: widget.onTap,
+      onClusterTap: widget.onClusterTap,
       onMapReady: widget.onMapReady,
       myLocationEnabled: widget.myLocationEnabled,
       myLocationOverride: widget.myLocationOverride,

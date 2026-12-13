@@ -358,6 +358,47 @@ void main() {
         expect(((polyArgs['add'] as List).first as Map)['id'], equals('poly_2'));
       },
     );
+
+    testWidgets(
+      'event#onClusterTap 回调正确透传聚合内成员 markerIds',
+      (WidgetTester tester) async {
+        final adapter = createTestableAdapter();
+        List<String>? receivedClusterIds;
+
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: UniversalMapView(
+              adapterOverride: adapter,
+              initialCameraPosition: const CameraPosition(
+                target: LatLng(30.6586, 104.0648),
+                zoom: 16.5,
+              ),
+              onClusterTap: (ids) => receivedClusterIds = ids,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        const codec = StandardMethodCodec();
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        await messenger.handlePlatformMessage(
+          channelName,
+          codec.encodeMethodCall(
+            const MethodCall('event#onClusterTap', {
+              'markerIds': ['hall_bubble_101', 'hall_bubble_102'],
+            }),
+          ),
+          (_) {},
+        );
+
+        expect(
+          receivedClusterIds,
+          equals(['hall_bubble_101', 'hall_bubble_102']),
+        );
+      },
+    );
   });
 }
 

@@ -545,6 +545,33 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             mapView.deselectAnnotation(cluster, animated: false)
             let coordinates = cluster.memberAnnotations.map(\.coordinate)
             guard !coordinates.isEmpty else { return }
+            let memberIds = cluster.memberAnnotations.compactMap {
+                ($0 as? CnMapPointAnnotation)?.markerId
+            }
+
+            // 计算聚合内成员坐标包围盒对角跨度（米）：同小区/同坐标或已接近最大缩放时
+            // 继续 fitBounds(maxZoom: 16.5) 无法散开聚合球，改为透传成员 ID 给宿主弹列表
+            var minX = Double.greatestFiniteMagnitude
+            var maxX = -Double.greatestFiniteMagnitude
+            var minY = Double.greatestFiniteMagnitude
+            var maxY = -Double.greatestFiniteMagnitude
+            for coord in coordinates {
+                let pt = MKMapPoint(coord)
+                if pt.x < minX { minX = pt.x }
+                if pt.x > maxX { maxX = pt.x }
+                if pt.y < minY { minY = pt.y }
+                if pt.y > maxY { maxY = pt.y }
+            }
+            let spanMeters = MKMapPoint(x: minX, y: minY).distance(to: MKMapPoint(x: maxX, y: maxY))
+            let currentZoom = AppleMapCameraHelper.currentZoom(for: mapView)
+
+            if (currentZoom >= 16.2 || spanMeters < 25.0), !memberIds.isEmpty {
+                channel.invokeMethod("event#onClusterTap", arguments: [
+                    "markerIds": memberIds
+                ])
+                return
+            }
+
             performProgrammaticMove {
                 AppleMapCameraHelper.fitBounds(
                     on: mapView,

@@ -27,6 +27,7 @@ abstract class MapSDKAdapter {
     CameraCallback? onCameraMove,
     CameraCallback? onCameraMoveEnd,
     TapCallback? onTap,
+    ClusterTapCallback? onClusterTap,
     VoidCallback? onMapReady,
     bool myLocationEnabled = true,
     LatLng? myLocationOverride,

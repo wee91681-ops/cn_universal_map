@@ -191,7 +191,10 @@ void main() {
       // 底图 + 注记层双层深色滤镜
       expect(find.byType(ColorFiltered), findsNWidgets(2));
 
-      // 响应式切换至卫星图层 + 浅色模式
+      CameraPosition? lastProgrammaticEnd;
+      var moveEndCount = 0;
+
+      // 响应式切换至卫星图层 + 浅色模式，并验证编程式移图补发 onCameraMoveEnd(hasGesture: false)
       await tester.pumpWidget(
         Directionality(
           textDirection: TextDirection.ltr,
@@ -207,6 +210,10 @@ void main() {
               ),
               isDark: false,
               mapStyle: MapStyle.satellite,
+              onCameraMoveEnd: (pos) {
+                moveEndCount++;
+                lastProgrammaticEnd = pos;
+              },
             ),
           ),
         ),
@@ -222,7 +229,14 @@ void main() {
         topOverlayHeight: 80,
         bottomOverlayHeight: 300,
       );
+      await tester.pump();
+      expect(moveEndCount, equals(1));
+      expect(lastProgrammaticEnd, isNotNull);
+      expect(lastProgrammaticEnd!.hasGesture, isFalse);
+
       await controller.resetNorth();
+      await tester.pump();
+      expect(moveEndCount, equals(2));
 
       controller.dispose();
     });

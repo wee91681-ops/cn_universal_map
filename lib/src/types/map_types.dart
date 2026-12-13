@@ -297,3 +297,6 @@ typedef CameraCallback = void Function(CameraPosition position);
 
 /// 地图点击回调（严格 WGS-84）。
 typedef TapCallback = void Function(LatLng position);
+
+/// 聚合标点点击回调（当同坐标或已达最大缩放无法继续散开时，返回聚合内成员标点 ID 列表）。
+typedef ClusterTapCallback = void Function(List<String> markerIds);

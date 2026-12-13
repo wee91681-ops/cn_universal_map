@@ -29,6 +29,7 @@ export 'src/types/map_types.dart'
     show
         CameraCallback,
         CameraPosition,
+        ClusterTapCallback,
         LatLng,
         MapCircle,
         MapIcon,
