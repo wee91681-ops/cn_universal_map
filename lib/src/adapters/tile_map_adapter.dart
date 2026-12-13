@@ -236,7 +236,9 @@ class _TileMapWidgetState extends State<_TileMapWidget> {
     if (!MapSDKFactory.isRunningInTestEnvironment()) {
       return CachedTileProvider(headers: config.headers);
     }
-    return fmap.NetworkTileProvider(headers: config.headers);
+    return fmap.NetworkTileProvider(
+      headers: Map<String, String>.of(config.headers),
+    );
   }
 
   ll.LatLng _toDisplay(LatLng wgs84) {

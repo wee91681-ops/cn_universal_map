@@ -35,8 +35,8 @@ class CachedTileProvider extends TileProvider {
     BaseCacheManager? cacheManager,
     Map<String, String> headers = const {},
   })  : cacheManager = cacheManager ?? sharedDefaultCacheManager,
-        customHeaders = headers,
-        super(headers: headers);
+        customHeaders = Map<String, String>.unmodifiable(headers),
+        super(headers: Map<String, String>.of(headers));
 
   @override
   ImageProvider getImage(TileCoordinates coordinates, TileLayer options) {
@@ -55,7 +55,7 @@ class NonDisposingTileProviderProxy extends TileProvider {
   final TileProvider delegate;
 
   NonDisposingTileProviderProxy(this.delegate)
-      : super(headers: delegate.headers);
+      : super(headers: Map<String, String>.of(delegate.headers));
 
   @override
   bool get supportsCancelLoading => delegate.supportsCancelLoading;
