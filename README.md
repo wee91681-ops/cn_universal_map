@@ -2,9 +2,9 @@
 
 `cn_universal_map` 是面向国内业务场景的跨端统一地图 Flutter 插件：
 
-- **iOS 端**：内置原生 Apple `MapKit`（`MKMapView`），中国大陆免费使用高德矢量底图，支持 120Hz ProMotion、App 内深浅色热同步、原生朝向蓝点、原生聚合与实时路况，并提供 SwiftPM + CocoaPods 双轨打包。
+- **iOS 端**：内置原生 Apple `MapKit`（`MKMapView`），中国内地免费使用高德矢量底图，支持 120Hz ProMotion、App 内深浅色热同步、原生朝向蓝点、原生聚合与实时路况，并提供 SwiftPM + CocoaPods 双轨打包。
 - **Android / 降级 / 测试端**：基于 `flutter_map` v8+ 多源离线瓦片，支持整层深色滤镜、48dp 屏幕步长导航方向箭头、内置脉冲蓝点与 `TileSourceConfig` 响应式热更新；同时预留隐私合规门面与 Android 插件壳，便于后续零侵入切换商业矢量引擎。
-- **统一 WGS-84 契约**：所有对外入参/出参经纬度严格为 **WGS-84**，插件内部按中国大陆精细边界多边形自动透明纠偏，业务层零感知且绝不误伤台湾及日韩东南亚地区。
+- **统一 WGS-84 契约**：所有对外入参/出参经纬度严格为 **WGS-84**，插件内部按 GCJ-02 偏移区（中国内地及海南岛）精细边界多边形自动透明纠偏，业务层零感知且绝不误伤港澳台及日韩东南亚等非偏移区。
 
 ---
 
@@ -361,7 +361,7 @@ Row(
 
 | 方法 | 说明 |
 | :--- | :--- |
-| `isInChinaMainland(lat, lng)` | 中国大陆 + 海南岛精细多边形判定（排除台湾、香港岛与日韩东南亚） |
+| `isInChinaMainland(lat, lng)` | GCJ-02 偏移区精细多边形判定（覆盖中国内地及海南岛，排除港澳台及日韩东南亚等非偏移区） |
 | `wgs84ToGcj02(LatLng)` / `gcj02ToWgs84(LatLng)` | WGS-84 ↔ GCJ-02（3 次迭代逆算，误差 `< 0.01m`） |
 | `wgs84ToBd09(LatLng)` / `bd09ToWgs84(LatLng)` | WGS-84 ↔ BD-09 |
 | `wgs84ToTile(LatLng, TileCoordSystem)` / `tileToWgs84(...)` | 按瓦片坐标系自动转换 |

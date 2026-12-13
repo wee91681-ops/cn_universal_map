@@ -10,9 +10,9 @@ import '../types/map_types.dart';
 ///
 /// 核心特性：
 /// 1. `gcj02ToWgs84` 采用 3 次迭代逆算，往返误差 `< 0.01m`。
-/// 2. 采用**中国大陆 + 海南岛精细多边形射线法**判定是否启用 GCJ-02 偏移，
-///    精准排除台湾省、香港/澳门非偏移区以及日、韩、东南亚等周边邻国，
-///    彻底避免单矩形外框导致的海外/台湾 300~500m 误偏移。
+/// 2. 采用 **GCJ-02 偏移区（中国内地及海南岛）精细多边形射线法**判定是否启用偏移，
+///    精准排除港澳台非偏移区以及日、韩、东南亚等海外地区，
+///    彻底避免单矩形外框导致的非偏移区 300~500m 误偏移。
 class CoordTransform {
   CoordTransform._();
 
@@ -21,10 +21,10 @@ class CoordTransform {
   static const double _ee = 0.00669342162296594323;
   static const double _xPi = 3.14159265358979324 * 3000.0 / 180.0;
 
-  /// 中国大陆主体精细边界多边形顶点（格式：[lat, lng] 顺时针闭合）。
+  /// 中国内地主体精细边界多边形顶点（格式：[lat, lng] 顺时针闭合）。
   ///
-  /// 边界紧贴国界与大陆海岸线，精准排除朝鲜半岛（首尔）、日本列岛（东京/冲绳）、
-  /// 台湾省（台北/高雄）、香港岛、越南（河内）、泰国、菲律宾及新加坡。
+  /// 边界紧贴国界与大陆海岸线，精准排除港澳台非偏移区及朝鲜半岛（首尔）、
+  /// 日本列岛（东京/冲绳）、越南（河内）、泰国、菲律宾、新加坡等海外地区。
   static const List<(double, double)> _mainlandPolygon = <(double, double)>[
     // 东北（黑龙江 -> 吉林 -> 辽宁）
     (53.56, 123.27), // 漠河
@@ -97,9 +97,9 @@ class CoordTransform {
     (19.95, 109.55), // 儋州/临高
   ];
 
-  /// 判定坐标是否位于需要启用 GCJ-02 偏移的中国大陆境内（含海南岛）。
+  /// 判定坐标是否位于需要启用 GCJ-02 偏移的中国内地（含海南岛）。
   ///
-  /// 台湾省、海外国家（日/韩/东南亚/欧美等）均返回 `false`。
+  /// 港澳台非偏移区及海外地区（日/韩/东南亚/欧美等）均返回 `false`。
   static bool isInChinaMainland(double lat, double lng) {
     // O(1) 外包矩形快速剪枝
     if (lng < 73.4 || lng > 135.1 || lat < 18.0 || lat > 53.65) {
@@ -113,7 +113,7 @@ class CoordTransform {
     return _pointInPolygon(lat, lng, _mainlandPolygon);
   }
 
-  /// 是否位于中国大陆偏移区之外（等价于 `!isInChinaMainland`）。
+  /// 是否位于 GCJ-02 偏移区之外（等价于 `!isInChinaMainland`）。
   static bool isOutOfChinaMainland(double lat, double lng) =>
       !isInChinaMainland(lat, lng);
 
@@ -156,7 +156,7 @@ class CoordTransform {
     }
   }
 
-  /// WGS-84 → GCJ-02（中国大陆精准偏移，境外及台湾直通返回）。
+  /// WGS-84 → GCJ-02（GCJ-02 偏移区精准偏移，港澳台及海外非偏移区直通返回）。
   static LatLng wgs84ToGcj02(LatLng wgs84) {
     debugValidateCoordinate(wgs84.latitude, wgs84.longitude, label: 'wgs84ToGcj02');
     final lat = wgs84.latitude;

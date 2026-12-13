@@ -19,7 +19,7 @@ double _haversineMeters(LatLng a, LatLng b) {
 }
 
 void main() {
-  group('CoordTransform 中国大陆多城市往返精度与边界判定', () {
+  group('CoordTransform GCJ-02 偏移区多城市往返精度与边界判定', () {
     const mainlandCities = <String, LatLng>{
       '北京天安门': LatLng(39.908722, 116.397499),
       '上海陆家嘴': LatLng(31.239666, 121.499809),
@@ -34,13 +34,13 @@ void main() {
       '拉萨': LatLng(29.652491, 91.172112),
     };
 
-    test('中国大陆多城市 WGS-84 <-> GCJ-02 往返误差严格 < 0.01m', () {
+    test('GCJ-02 偏移区多城市 WGS-84 <-> GCJ-02 往返误差严格 < 0.01m', () {
       for (final entry in mainlandCities.entries) {
         final wgs = entry.value;
         expect(
           CoordTransform.isInChinaMainland(wgs.latitude, wgs.longitude),
           isTrue,
-          reason: '${entry.key} 应判定位于中国大陆偏移区内',
+          reason: '${entry.key} 应判定位于 GCJ-02 偏移区内',
         );
 
         final gcj = CoordTransform.wgs84ToGcj02(wgs);
@@ -62,7 +62,7 @@ void main() {
       }
     });
 
-    test('中国大陆多城市 WGS-84 <-> BD-09 往返误差 < 1m', () {
+    test('GCJ-02 偏移区多城市 WGS-84 <-> BD-09 往返误差 < 1m', () {
       for (final entry in mainlandCities.entries) {
         final wgs = entry.value;
         final bd = CoordTransform.wgs84ToBd09(wgs);
@@ -75,7 +75,7 @@ void main() {
       }
     });
 
-    test('台湾省、香港岛及日韩东南亚海外城市零偏移（不被粗糙矩形误伤）', () {
+    test('港澳台非偏移区及日韩东南亚海外城市零偏移（不被粗糙矩形误伤）', () {
       const nonMainlandCities = <String, LatLng>{
         '台北101': LatLng(25.033964, 121.564468),
         '高雄': LatLng(22.627278, 120.301435),
@@ -95,7 +95,7 @@ void main() {
         expect(
           CoordTransform.isInChinaMainland(pt.latitude, pt.longitude),
           isFalse,
-          reason: '${entry.key} 不应误判为中国大陆偏移区',
+          reason: '${entry.key} 不应误判为 GCJ-02 偏移区',
         );
         expect(CoordTransform.wgs84ToGcj02(pt), equals(pt));
         expect(CoordTransform.gcj02ToWgs84(pt), equals(pt));
