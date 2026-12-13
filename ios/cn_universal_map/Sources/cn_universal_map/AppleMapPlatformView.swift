@@ -1,12 +1,16 @@
+import CoreLocation
 import Flutter
 import MapKit
 import UIKit
+#if DEBUG
+import os
+#endif
 
-/// 监听首次挂载到窗口且具备有效非零 `bounds` 的容器视图（杜绝使用 `UIScreen.main` 兜底，
-/// 并避免在 `window == nil` 时提前执行 `setVisibleMapRect` 被 MapKit 默认世界视角覆盖）。
+/// 监听首次挂载到窗口且具备有效非零 `bounds` 的容器视图。
+/// 杜绝以 `0×0` 或 `1×1` 退化尺寸提前实例化 `MKMapView`。
 private final class LayoutNotifyingContainerView: UIView {
     var onValidLayout: (() -> Void)?
-    private var lastValidSize: CGSize = .zero
+    private var lastNotifiedSize: CGSize = .zero
     private var hasNotifiedInWindow = false
 
     override func didMoveToWindow() {
@@ -21,38 +25,275 @@ private final class LayoutNotifyingContainerView: UIView {
 
     private func notifyIfReady() {
         guard window != nil, bounds.width > 1.0, bounds.height > 1.0 else { return }
-        if !hasNotifiedInWindow || bounds.size != lastValidSize {
+        if !hasNotifiedInWindow || bounds.size != lastNotifiedSize {
             hasNotifiedInWindow = true
-            lastValidSize = bounds.size
+            lastNotifiedSize = bounds.size
             onValidLayout?()
         }
     }
 }
 
+/// 保持插入顺序的字典存储，用于首次布局前安全归并多次增删改同步载荷。
+private struct OrderedPayloadStore {
+    private var orderedIds: [String] = []
+    private var itemsById: [String: [String: Any]] = [:]
+
+    var values: [[String: Any]] {
+        orderedIds.compactMap { itemsById[$0] }
+    }
+
+    mutating func applyInitial(_ list: [[String: Any]]?) {
+        guard let list = list else { return }
+        for item in list {
+            upsert(item)
+        }
+    }
+
+    mutating func sync(add: [[String: Any]], update: [[String: Any]], removeIds: [String]) {
+        if !removeIds.isEmpty {
+            let removeSet = Set(removeIds)
+            for id in removeSet {
+                itemsById.removeValue(forKey: id)
+            }
+            orderedIds.removeAll { removeSet.contains($0) }
+        }
+        for item in add {
+            upsert(item)
+        }
+        for item in update {
+            upsert(item)
+        }
+    }
+
+    private mutating func upsert(_ item: [String: Any]) {
+        guard let id = item["id"] as? String else { return }
+        if itemsById[id] == nil {
+            orderedIds.append(id)
+        }
+        itemsById[id] = item
+    }
+}
+
+/// 权威编程相机意图规约。
+private enum CameraSpec {
+    case move(
+        target: CLLocationCoordinate2D,
+        zoom: Double?,
+        bearing: Double?,
+        resetRotation: Bool,
+        topOverlayHeight: Double,
+        bottomOverlayHeight: Double
+    )
+    case fitBounds(
+        points: [CLLocationCoordinate2D],
+        padding: UIEdgeInsets,
+        maxZoom: Double,
+        resetRotation: Bool
+    )
+
+    func withResetNorth() -> CameraSpec {
+        switch self {
+        case let .move(target, zoom, _, _, topOverlayHeight, bottomOverlayHeight):
+            return .move(
+                target: target,
+                zoom: zoom,
+                bearing: 0.0,
+                resetRotation: true,
+                topOverlayHeight: topOverlayHeight,
+                bottomOverlayHeight: bottomOverlayHeight
+            )
+        case let .fitBounds(points, padding, maxZoom, _):
+            return .fitBounds(
+                points: points,
+                padding: padding,
+                maxZoom: maxZoom,
+                resetRotation: true
+            )
+        }
+    }
+
+    func apply(to mapView: MKMapView, animated: Bool) {
+        switch self {
+        case let .move(target, zoom, bearing, resetRotation, topOverlayHeight, bottomOverlayHeight):
+            AppleMapCameraHelper.moveCamera(
+                on: mapView,
+                target: target,
+                zoom: zoom,
+                bearing: bearing,
+                resetRotation: resetRotation,
+                animated: animated,
+                topOverlayHeight: topOverlayHeight,
+                bottomOverlayHeight: bottomOverlayHeight
+            )
+        case let .fitBounds(points, padding, maxZoom, resetRotation):
+            AppleMapCameraHelper.fitBounds(
+                on: mapView,
+                points: points,
+                padding: padding,
+                maxZoom: maxZoom,
+                resetRotation: resetRotation,
+                animated: animated
+            )
+        }
+    }
+
+    /// 校验异步编程动画落停时是否被系统默认世界/国家视野劫持。
+    func isGrosslyViolated(by mapView: MKMapView) -> Bool {
+        guard mapView.bounds.width > 1.0, mapView.bounds.height > 1.0 else {
+            return false
+        }
+        let liveZoom = AppleMapCameraHelper.currentZoom(for: mapView)
+
+        switch self {
+        case let .move(target, zoom, bearing, resetRotation, topOverlayHeight, bottomOverlayHeight):
+            let expectedZoom = AppleMapCameraHelper.clampZoomValue(zoom ?? liveZoom)
+            if zoom != nil, abs(liveZoom - expectedZoom) > 0.85 {
+                return true
+            }
+            let expectedHeading = bearing ?? (resetRotation ? 0.0 : mapView.camera.heading)
+            let expectedCenter = AppleMapCameraHelper.visualShiftedCoordinate(
+                target: target,
+                targetZoom: expectedZoom,
+                heading: expectedHeading,
+                topOverlayHeight: topOverlayHeight,
+                bottomOverlayHeight: bottomOverlayHeight
+            )
+            let projected = mapView.convert(expectedCenter, toPointTo: mapView)
+            let driftPt = hypot(
+                Double(projected.x - mapView.bounds.midX),
+                Double(projected.y - mapView.bounds.midY)
+            )
+            let maxTolerancePt = max(
+                24.0,
+                Double(max(mapView.bounds.width, mapView.bounds.height)) * 0.08
+            )
+            return driftPt > maxTolerancePt
+
+        case let .fitBounds(points, padding, maxZoom, resetRotation):
+            guard !points.isEmpty else { return false }
+            if points.count == 1 {
+                let singleSpec = CameraSpec.move(
+                    target: points[0],
+                    zoom: min(15.0, maxZoom),
+                    bearing: nil,
+                    resetRotation: resetRotation,
+                    topOverlayHeight: Double(padding.top),
+                    bottomOverlayHeight: Double(padding.bottom)
+                )
+                return singleSpec.isGrosslyViolated(by: mapView)
+            }
+            let clampedMax = AppleMapCameraHelper.clampZoomValue(maxZoom)
+            if liveZoom > clampedMax + 0.85 {
+                return true
+            }
+            var unionRect = MKMapRect.null
+            for coord in points {
+                let pt = MKMapPoint(coord)
+                unionRect = unionRect.union(MKMapRect(x: pt.x, y: pt.y, width: 0.1, height: 0.1))
+            }
+            let minMapPointsPerPt = MKMapSize.world.width / (256.0 * pow(2.0, clampedMax))
+            let minViewportSpan = Double(max(mapView.bounds.width, mapView.bounds.height)) * minMapPointsPerPt
+            let expectedBaseSpan = max(unionRect.size.width, unionRect.size.height, minViewportSpan)
+            let visibleRect = mapView.visibleMapRect
+            let visibleSpan = max(visibleRect.size.width, visibleRect.size.height)
+            if visibleSpan > expectedBaseSpan * 8.0 {
+                return true
+            }
+            let centerPoint = MKMapPoint(x: unionRect.midX, y: unionRect.midY)
+            let expandedVisible = visibleRect.insetBy(
+                dx: -visibleRect.size.width * 0.5,
+                dy: -visibleRect.size.height * 0.5
+            )
+            return !expandedVisible.contains(centerPoint)
+        }
+    }
+}
+
+/// 同步写入 `MKMapView` 后立即读回的实测落盘快照（天然吸收旋转视场角换算与 `maxZoom` 钳制偏差）。
+private struct AppliedCameraSnapshot {
+    let centerCoordinate: CLLocationCoordinate2D
+    let zoom: Double
+    let heading: CLLocationDirection
+
+    static func capture(from mapView: MKMapView) -> AppliedCameraSnapshot {
+        AppliedCameraSnapshot(
+            centerCoordinate: mapView.centerCoordinate,
+            zoom: AppleMapCameraHelper.currentZoom(for: mapView),
+            heading: mapView.camera.heading
+        )
+    }
+
+    func hasSignificantDrift(on mapView: MKMapView) -> Bool {
+        let liveZoom = AppleMapCameraHelper.currentZoom(for: mapView)
+        if abs(liveZoom - zoom) > 0.15 {
+            return true
+        }
+        guard mapView.bounds.width > 1.0, mapView.bounds.height > 1.0 else {
+            return false
+        }
+        let projected = mapView.convert(centerCoordinate, toPointTo: mapView)
+        let dx = Double(projected.x - mapView.bounds.midX)
+        let dy = Double(projected.y - mapView.bounds.midY)
+        return hypot(dx, dy) > 2.0
+    }
+}
+
+/// 启动期与编程移图期间的相机所有权状态机。
+private enum CameraOwnership {
+    case guarding(spec: CameraSpec, applied: AppliedCameraSnapshot, corrections: Int)
+    case animatingApi(spec: CameraSpec, corrections: Int)
+    case userControlled
+}
+
+/// 首次有效布局前暂存的初始化与增量同步数据。
+private struct PendingMapSpec {
+    var cameraSpec: CameraSpec?
+    var icons: [String: FlutterStandardTypedData] = [:]
+    var markers = OrderedPayloadStore()
+    var polylines = OrderedPayloadStore()
+    var circles = OrderedPayloadStore()
+    var polygons = OrderedPayloadStore()
+}
+
+/// 已完成真实非零尺寸实例化的运行时地图上下文（编译期杜绝未挂载空解包）。
+private struct MountedMapContext {
+    let mapView: MKMapView
+    let markerManager: AppleMapMarkerManager
+    let overlayManager: AppleMapOverlayManager
+    var lastAppliedSize: CGSize
+}
+
 /// iOS 原生 Apple `MapKit` PlatformView 实现。
 final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelegate, UIGestureRecognizerDelegate {
+    private static let maxGuardCorrections = 3
+
+    #if DEBUG
+    private static let logger = Logger(subsystem: "cn.universal.map", category: "AppleMap")
+    #endif
+
     private let containerView: LayoutNotifyingContainerView
-    private let mapView: MKMapView
     private let channel: FlutterMethodChannel
-    private let markerManager: AppleMapMarkerManager
-    private let overlayManager: AppleMapOverlayManager
+    private let registrar: FlutterPluginRegistrar
 
     private var isDisposed = false
-    private var hasValidLayout = false
-    private var pendingCameraAction: (() -> Void)?
-    private var lastProgrammaticCameraAction: (() -> Void)?
-    private var lastProgrammaticRequestedZoom: Double?
-    private var coldStartRecoveryCount = 0
-    private var coldStartRecoveryWorkItem: DispatchWorkItem?
+    private var pendingSpec: PendingMapSpec? = PendingMapSpec()
+    private var mountedContext: MountedMapContext?
+    private var pendingReadyResults: [FlutterResult] = []
+    private var cameraOwnership: CameraOwnership = .userControlled
+    private var hasLoggedFirstRender = false
 
-    /// 持久化图层与路况状态，确保 iOS 16+ `MKMapConfiguration` 热切换原子一致。
+    /// 持久化地图选项状态（跨延迟挂载与 iOS 16+ `MKMapConfiguration` 热切换保持原子一致）。
+    private var currentIsDark: Bool?
+    private var currentMyLocationEnabled: Bool?
     private var currentMapStyle: String = "standard"
     private var currentShowTraffic: Bool = false
+    private var currentAttributionBottomInset: Double?
 
-    /// 同步调用栈范围标记 + 活跃编程过渡计数器：
-    /// 彻底解决重叠编程移图打断与原地 No-op 导致的 `hasGesture` 误报问题。
+    /// 三路相机变更来源追踪：严格隔离用户手势（user）、编程接口（api）与系统自发变更（system）。
     private var isInvokingProgrammaticAPI = false
-    private var programmaticTransitionDepth = 0
+    private var apiTransitionDepth = 0
+    private var apiTransitionSeq: UInt64 = 0
+    private var systemTransitionDepth = 0
     private var lastCameraMoveHasGesture = false
     private var lastUserTouchTimestamp: CFTimeInterval = 0
 
@@ -69,31 +310,19 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         args: [String: Any]?,
         registrar: FlutterPluginRegistrar
     ) {
-        let initialFrame = frame.isEmpty ? CGRect(x: 0, y: 0, width: 1, height: 1) : frame
-        let container = LayoutNotifyingContainerView(frame: initialFrame)
+        let container = LayoutNotifyingContainerView(frame: frame)
         container.clipsToBounds = true
 
-        let mkView = MKMapView(frame: container.bounds)
-        mkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        mkView.showsCompass = false
-        mkView.showsScale = false
-        mkView.isPitchEnabled = false
-        container.addSubview(mkView)
-
         self.containerView = container
-        self.mapView = mkView
+        self.registrar = registrar
         self.channel = FlutterMethodChannel(
             name: "cn_universal_map/view_\(viewId)",
             binaryMessenger: registrar.messenger()
         )
-        self.markerManager = AppleMapMarkerManager(mapView: mkView, registrar: registrar)
-        self.overlayManager = AppleMapOverlayManager(mapView: mkView)
 
         super.init()
 
-        mkView.delegate = self
-        setupTapGesture()
-        applyInitialArguments(args)
+        captureInitialArguments(args)
 
         container.onValidLayout = { [weak self] in
             self?.handleValidLayout()
@@ -116,6 +345,9 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                 }
             }
         }
+
+        // 若外部构造时已传入有效尺寸且已挂载窗口，立即尝试初始化
+        handleValidLayout()
     }
 
     func view() -> UIView {
@@ -123,28 +355,211 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     deinit {
-        let mv = mapView
+        let ctx = mountedContext
         let ch = channel
+        let callbacks = pendingReadyResults
         if Thread.isMainThread {
             ch.setMethodCallHandler(nil)
-            mv.delegate = nil
-            mv.showsUserLocation = false
-            mv.removeAnnotations(mv.annotations)
-            mv.removeOverlays(mv.overlays)
-        } else {
-            DispatchQueue.main.async {
-                ch.setMethodCallHandler(nil)
+            for cb in callbacks {
+                cb(nil)
+            }
+            if let mv = ctx?.mapView {
                 mv.delegate = nil
                 mv.showsUserLocation = false
                 mv.removeAnnotations(mv.annotations)
                 mv.removeOverlays(mv.overlays)
             }
+        } else {
+            DispatchQueue.main.async {
+                ch.setMethodCallHandler(nil)
+                for cb in callbacks {
+                    cb(nil)
+                }
+                if let mv = ctx?.mapView {
+                    mv.delegate = nil
+                    mv.showsUserLocation = false
+                    mv.removeAnnotations(mv.annotations)
+                    mv.removeOverlays(mv.overlays)
+                }
+            }
         }
     }
 
-    // MARK: - 初始化与手势配置
+    private func debugLog(_ message: String) {
+        #if DEBUG
+        Self.logger.debug("\(message, privacy: .public)")
+        #endif
+    }
 
-    private func setupTapGesture() {
+    // MARK: - 延迟实例化与容器尺寸维持
+
+    private func captureInitialArguments(_ args: [String: Any]?) {
+        guard let args = args else { return }
+        updateStoredOptions(from: args)
+
+        if let icons = args["icons"] as? [String: FlutterStandardTypedData] {
+            for (k, v) in icons {
+                pendingSpec?.icons[k] = v
+            }
+        }
+        pendingSpec?.markers.applyInitial(args["markers"] as? [[String: Any]])
+        pendingSpec?.polylines.applyInitial(args["polylines"] as? [[String: Any]])
+        pendingSpec?.circles.applyInitial(args["circles"] as? [[String: Any]])
+        pendingSpec?.polygons.applyInitial(args["polygons"] as? [[String: Any]])
+
+        if let initialTarget = args["initialTarget"] as? [String: Any],
+           let lat = (initialTarget["lat"] as? NSNumber)?.doubleValue,
+           let lng = (initialTarget["lng"] as? NSNumber)?.doubleValue {
+            let zoom = (args["initialZoom"] as? NSNumber)?.doubleValue ?? 15.0
+            let initialBearing = (args["initialBearing"] as? NSNumber)?.doubleValue ?? 0.0
+            pendingSpec?.cameraSpec = .move(
+                target: CLLocationCoordinate2D(latitude: lat, longitude: lng),
+                zoom: zoom,
+                bearing: initialBearing,
+                resetRotation: abs(initialBearing) < 0.01,
+                topOverlayHeight: 0.0,
+                bottomOverlayHeight: 0.0
+            )
+        }
+    }
+
+    private func handleValidLayout() {
+        guard !isDisposed,
+              containerView.window != nil,
+              containerView.bounds.width > 1.0,
+              containerView.bounds.height > 1.0 else {
+            return
+        }
+
+        if var ctx = mountedContext {
+            let newBounds = containerView.bounds
+            let dw = abs(newBounds.width - ctx.lastAppliedSize.width)
+            let dh = abs(newBounds.height - ctx.lastAppliedSize.height)
+            guard dw > 0.5 || dh > 0.5 else { return }
+
+            let preResizeCenter = ctx.mapView.centerCoordinate
+            let preResizeZoom = AppleMapCameraHelper.currentZoom(for: ctx.mapView)
+            let preResizeHeading = ctx.mapView.camera.heading
+
+            // 无条件先同步视图几何尺寸，避免手势或飞行动画期间旋转/分屏导致视图裁切
+            ctx.mapView.frame = newBounds
+            ctx.mapView.layoutIfNeeded()
+            ctx.lastAppliedSize = newBounds.size
+            mountedContext = ctx
+
+            guard !hasActiveUserMapGesture(), apiTransitionDepth == 0 else {
+                return
+            }
+
+            switch cameraOwnership {
+            case let .guarding(spec, _, corrections):
+                performProgrammaticMove {
+                    spec.apply(to: ctx.mapView, animated: false)
+                }
+                let refreshed = AppliedCameraSnapshot.capture(from: ctx.mapView)
+                cameraOwnership = .guarding(
+                    spec: spec,
+                    applied: refreshed,
+                    corrections: corrections
+                )
+                debugLog("[Lifecycle] Resized in guarding state (\(newBounds.width)x\(newBounds.height)), refreshed zoom=\(refreshed.zoom)")
+
+            case .userControlled:
+                performProgrammaticMove {
+                    AppleMapCameraHelper.moveCamera(
+                        on: ctx.mapView,
+                        target: preResizeCenter,
+                        zoom: preResizeZoom,
+                        bearing: preResizeHeading,
+                        resetRotation: abs(preResizeHeading) < 0.01,
+                        animated: false,
+                        topOverlayHeight: 0.0,
+                        bottomOverlayHeight: 0.0
+                    )
+                }
+
+            case .animatingApi:
+                break
+            }
+            return
+        }
+
+        mountMapViewIfNeeded()
+    }
+
+    private func mountMapViewIfNeeded() {
+        guard mountedContext == nil,
+              !isDisposed,
+              containerView.window != nil,
+              containerView.bounds.width > 1.0,
+              containerView.bounds.height > 1.0 else {
+            return
+        }
+
+        let spec = pendingSpec ?? PendingMapSpec()
+        pendingSpec = nil
+
+        // 以真实非零视口直接实例化 MKMapView（不设 autoresizingMask，由 handleValidLayout 显式维持相机不变性）
+        let mkView = MKMapView(frame: containerView.bounds)
+        mkView.showsCompass = false
+        mkView.showsScale = false
+        mkView.isPitchEnabled = false
+
+        syncStoredOptions(to: mkView, forceSyncConfiguration: true)
+
+        containerView.addSubview(mkView)
+        mkView.layoutIfNeeded()
+
+        // 在绑定 delegate 前同步落盘初始相机并捕获实测快照，消除冷启动 1x1 退化视口引发的系统重置
+        if let initialCamera = spec.cameraSpec {
+            performProgrammaticMove {
+                initialCamera.apply(to: mkView, animated: false)
+            }
+            let applied = AppliedCameraSnapshot.capture(from: mkView)
+            cameraOwnership = .guarding(spec: initialCamera, applied: applied, corrections: 0)
+            debugLog("[Lifecycle] Mounted MKMapView (\(mkView.bounds.width)x\(mkView.bounds.height)), appliedZoom=\(applied.zoom)")
+        } else {
+            cameraOwnership = .userControlled
+        }
+
+        let markerMgr = AppleMapMarkerManager(mapView: mkView, registrar: registrar)
+        let overlayMgr = AppleMapOverlayManager(mapView: mkView)
+
+        let initialMarkers = spec.markers.values
+        markerMgr.applyInitial(
+            markers: initialMarkers.isEmpty ? nil : initialMarkers,
+            icons: spec.icons.isEmpty ? nil : spec.icons
+        )
+        let initialPolylines = spec.polylines.values
+        let initialCircles = spec.circles.values
+        let initialPolygons = spec.polygons.values
+        overlayMgr.applyInitial(
+            polylines: initialPolylines.isEmpty ? nil : initialPolylines,
+            circles: initialCircles.isEmpty ? nil : initialCircles,
+            polygons: initialPolygons.isEmpty ? nil : initialPolygons
+        )
+
+        mkView.delegate = self
+        setupTapGesture(on: mkView)
+
+        mountedContext = MountedMapContext(
+            mapView: mkView,
+            markerManager: markerMgr,
+            overlayManager: overlayMgr,
+            lastAppliedSize: containerView.bounds.size
+        )
+
+        if !pendingReadyResults.isEmpty {
+            let readyPayload = currentCameraPayload(for: mkView, hasGesture: false)
+            let callbacks = pendingReadyResults
+            pendingReadyResults.removeAll()
+            for cb in callbacks {
+                cb(readyPayload)
+            }
+        }
+    }
+
+    private func setupTapGesture(on mapView: MKMapView) {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleMapTap(_:)))
         tap.numberOfTapsRequired = 1
         tap.cancelsTouchesInView = false
@@ -175,128 +590,57 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         return found
     }
 
-    private func applyInitialArguments(_ args: [String: Any]?) {
-        guard let args = args else { return }
-
-        applyOptions(args, forceSyncConfiguration: true)
-
-        let icons = args["icons"] as? [String: FlutterStandardTypedData]
-        markerManager.applyInitial(
-            markers: args["markers"] as? [[String: Any]],
-            icons: icons
-        )
-        overlayManager.applyInitial(
-            polylines: args["polylines"] as? [[String: Any]],
-            circles: args["circles"] as? [[String: Any]],
-            polygons: args["polygons"] as? [[String: Any]]
-        )
-
-        if let initialTarget = args["initialTarget"] as? [String: Any],
-           let lat = (initialTarget["lat"] as? NSNumber)?.doubleValue,
-           let lng = (initialTarget["lng"] as? NSNumber)?.doubleValue {
-            let zoom = (args["initialZoom"] as? NSNumber)?.doubleValue ?? 15.0
-            let initialBearing = (args["initialBearing"] as? NSNumber)?.doubleValue ?? 0.0
-            let coord = CLLocationCoordinate2D(latitude: lat, longitude: lng)
-            let initialAction: () -> Void = { [weak self] in
-                guard let self = self else { return }
-                self.performProgrammaticMove {
-                    AppleMapCameraHelper.moveCamera(
-                        on: self.mapView,
-                        target: coord,
-                        zoom: zoom,
-                        bearing: initialBearing,
-                        resetRotation: abs(initialBearing) < 0.01,
-                        animated: false,
-                        topOverlayHeight: 0,
-                        bottomOverlayHeight: 0
-                    )
-                }
-            }
-            lastProgrammaticCameraAction = initialAction
-            lastProgrammaticRequestedZoom = zoom
-            enqueueOrRunCameraAction(initialAction)
-        }
-    }
-
-    private func scheduleColdStartZoomRecoveryIfNeeded() {
-        coldStartRecoveryWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.recoverColdStartWorldZoomIfNeeded()
-        }
-        coldStartRecoveryWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: item)
-    }
-
-    private func recoverColdStartWorldZoomIfNeeded() {
-        guard !isDisposed,
-              hasValidLayout,
-              containerView.window != nil,
-              lastUserTouchTimestamp == 0,
-              coldStartRecoveryCount < 2,
-              let requestedZoom = lastProgrammaticRequestedZoom,
-              requestedZoom >= 8.0,
-              AppleMapCameraHelper.currentZoom(for: mapView) < 5.5,
-              let recovery = lastProgrammaticCameraAction else {
-            return
-        }
-        coldStartRecoveryCount += 1
-        recovery()
-    }
-
-    private func handleValidLayout() {
-        guard !isDisposed,
-              containerView.window != nil,
-              containerView.bounds.width > 1.0,
-              containerView.bounds.height > 1.0 else {
-            return
-        }
-        if mapView.frame != containerView.bounds {
-            mapView.frame = containerView.bounds
-        }
-        mapView.layoutIfNeeded()
-
-        if !hasValidLayout {
-            // 首次挂载至 UIWindow 时，延迟到下一个主线程 RunLoop 再执行挂起相机指令，
-            // 避免 MKMapView 首次 attach 到窗口时用默认世界视角覆盖掉初始缩放与冷启动定位。
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self,
-                      !self.isDisposed,
-                      self.containerView.window != nil,
-                      self.mapView.bounds.width > 1.0,
-                      self.mapView.bounds.height > 1.0 else {
-                    return
-                }
-                self.hasValidLayout = true
-                if let pending = self.pendingCameraAction {
-                    self.pendingCameraAction = nil
-                    pending()
-                }
-                self.scheduleColdStartZoomRecoveryIfNeeded()
-            }
-            return
-        }
-
-        if let pending = pendingCameraAction {
-            pendingCameraAction = nil
-            pending()
-        }
-    }
-
-    private func enqueueOrRunCameraAction(_ action: @escaping () -> Void) {
-        if hasValidLayout &&
-            containerView.window != nil &&
-            mapView.bounds.width > 1.0 &&
-            mapView.bounds.height > 1.0 {
-            action()
-        } else {
-            pendingCameraAction = action
-        }
-    }
-
     private func performProgrammaticMove(_ block: () -> Void) {
+        let previous = isInvokingProgrammaticAPI
         isInvokingProgrammaticAPI = true
-        defer { isInvokingProgrammaticAPI = false }
+        defer { isInvokingProgrammaticAPI = previous }
         block()
+    }
+
+    private func executeCameraSpec(_ spec: CameraSpec, animated: Bool) {
+        guard let ctx = mountedContext else {
+            pendingSpec?.cameraSpec = spec
+            return
+        }
+
+        let mapView = ctx.mapView
+        let preSeq = apiTransitionSeq
+
+        switch cameraOwnership {
+        case let .guarding(_, _, corrections), let .animatingApi(_, corrections):
+            cameraOwnership = .animatingApi(spec: spec, corrections: corrections)
+            performProgrammaticMove {
+                spec.apply(to: mapView, animated: animated)
+            }
+            if apiTransitionDepth == 0, case let .animatingApi(activeSpec, activeCorrections) = cameraOwnership {
+                // 同步已完成（animated == false）或原地 No-op 未起异步动画
+                if !animated || !activeSpec.isGrosslyViolated(by: mapView) {
+                    let applied = AppliedCameraSnapshot.capture(from: mapView)
+                    cameraOwnership = .guarding(
+                        spec: activeSpec,
+                        applied: applied,
+                        corrections: activeCorrections
+                    )
+                    if apiTransitionSeq == preSeq {
+                        emitSettledProgrammaticPayload(for: mapView)
+                    }
+                }
+            }
+
+        case .userControlled:
+            performProgrammaticMove {
+                spec.apply(to: mapView, animated: animated)
+            }
+            if apiTransitionSeq == preSeq {
+                emitSettledProgrammaticPayload(for: mapView)
+            }
+        }
+    }
+
+    private func emitSettledProgrammaticPayload(for mapView: MKMapView) {
+        let payload = currentCameraPayload(for: mapView, hasGesture: false)
+        channel.invokeMethod("event#onCameraMove", arguments: payload)
+        channel.invokeMethod("event#onCameraMoveEnd", arguments: payload)
     }
 
     // MARK: - MethodChannel 路由
@@ -309,6 +653,14 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         let args = call.arguments as? [String: Any] ?? [:]
 
         switch call.method {
+        case "map#waitForReady":
+            if let ctx = mountedContext {
+                result(currentCameraPayload(for: ctx.mapView, hasGesture: false))
+            } else {
+                pendingReadyResults.append(result)
+                handleValidLayout()
+            }
+
         case "camera#move":
             guard let lat = (args["lat"] as? NSNumber)?.doubleValue,
                   let lng = (args["lng"] as? NSNumber)?.doubleValue else {
@@ -316,36 +668,23 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                 return
             }
             let zoom = (args["zoom"] as? NSNumber)?.doubleValue
+            let bearing = (args["bearing"] as? NSNumber)?.doubleValue
             let resetRotation = (args["resetRotation"] as? Bool) ?? true
             let animated = (args["animated"] as? Bool) ?? true
             let topOverlay = (args["topOverlayHeight"] as? NSNumber)?.doubleValue ?? 0.0
             let bottomOverlay = (args["bottomOverlayHeight"] as? NSNumber)?.doubleValue ?? 0.0
-            let coord = CLLocationCoordinate2D(latitude: lat, longitude: lng)
-
-            let moveAction: () -> Void = { [weak self] in
-                guard let self = self else { return }
-                self.performProgrammaticMove {
-                    AppleMapCameraHelper.moveCamera(
-                        on: self.mapView,
-                        target: coord,
-                        zoom: zoom,
-                        resetRotation: resetRotation,
-                        animated: animated,
-                        topOverlayHeight: topOverlay,
-                        bottomOverlayHeight: bottomOverlay
-                    )
-                }
-            }
-            if let explicitZoom = zoom, explicitZoom >= 8.0, lastUserTouchTimestamp == 0 {
-                lastProgrammaticCameraAction = moveAction
-                lastProgrammaticRequestedZoom = explicitZoom
-            }
-            enqueueOrRunCameraAction(moveAction)
+            let spec = CameraSpec.move(
+                target: CLLocationCoordinate2D(latitude: lat, longitude: lng),
+                zoom: zoom,
+                bearing: bearing,
+                resetRotation: resetRotation,
+                topOverlayHeight: topOverlay,
+                bottomOverlayHeight: bottomOverlay
+            )
+            executeCameraSpec(spec, animated: animated)
             result(nil)
 
         case "camera#fitBounds":
-            lastProgrammaticCameraAction = nil
-            lastProgrammaticRequestedZoom = nil
             let rawPoints = args["points"] as? [[String: Any]] ?? []
             var coords: [CLLocationCoordinate2D] = []
             coords.reserveCapacity(rawPoints.count)
@@ -354,6 +693,10 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                    let lng = (pt["lng"] as? NSNumber)?.doubleValue {
                     coords.append(CLLocationCoordinate2D(latitude: lat, longitude: lng))
                 }
+            }
+            guard !coords.isEmpty else {
+                result(nil)
+                return
             }
             let pad = args["padding"] as? [String: Any] ?? [:]
             let insets = UIEdgeInsets(
@@ -365,78 +708,101 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             let maxZoom = (args["maxZoom"] as? NSNumber)?.doubleValue ?? 16.0
             let resetRotation = (args["resetRotation"] as? Bool) ?? true
             let animated = (args["animated"] as? Bool) ?? true
-
-            enqueueOrRunCameraAction { [weak self] in
-                guard let self = self else { return }
-                self.performProgrammaticMove {
-                    AppleMapCameraHelper.fitBounds(
-                        on: self.mapView,
-                        points: coords,
-                        padding: insets,
-                        maxZoom: maxZoom,
-                        resetRotation: resetRotation,
-                        animated: animated
-                    )
-                }
-            }
+            let spec = CameraSpec.fitBounds(
+                points: coords,
+                padding: insets,
+                maxZoom: maxZoom,
+                resetRotation: resetRotation
+            )
+            executeCameraSpec(spec, animated: animated)
             result(nil)
 
         case "camera#resetNorth":
             let animated = (args["animated"] as? Bool) ?? true
-            enqueueOrRunCameraAction { [weak self] in
-                guard let self = self else { return }
-                self.performProgrammaticMove {
-                    AppleMapCameraHelper.resetNorth(on: self.mapView, animated: animated)
-                }
+            if let ctx = mountedContext {
+                let liveCenter = ctx.mapView.centerCoordinate
+                let liveZoom = AppleMapCameraHelper.currentZoom(for: ctx.mapView)
+                let spec = CameraSpec.move(
+                    target: liveCenter,
+                    zoom: liveZoom,
+                    bearing: 0.0,
+                    resetRotation: true,
+                    topOverlayHeight: 0.0,
+                    bottomOverlayHeight: 0.0
+                )
+                executeCameraSpec(spec, animated: animated)
+            } else if let existing = pendingSpec?.cameraSpec {
+                pendingSpec?.cameraSpec = existing.withResetNorth()
             }
             result(nil)
 
         case "camera#pointToLatLng":
             guard let x = (args["x"] as? NSNumber)?.doubleValue,
                   let y = (args["y"] as? NSNumber)?.doubleValue,
-                  mapView.bounds.width > 1.0,
-                  mapView.bounds.height > 1.0 else {
+                  let ctx = mountedContext,
+                  ctx.mapView.bounds.width > 1.0,
+                  ctx.mapView.bounds.height > 1.0 else {
                 result(nil)
                 return
             }
-            let coord = mapView.convert(CGPoint(x: x, y: y), toCoordinateFrom: mapView)
+            let coord = ctx.mapView.convert(CGPoint(x: x, y: y), toCoordinateFrom: ctx.mapView)
             result(["lat": coord.latitude, "lng": coord.longitude])
 
         case "markers#sync":
-            markerManager.sync(
-                add: args["add"] as? [[String: Any]] ?? [],
-                update: args["update"] as? [[String: Any]] ?? [],
-                removeIds: args["removeIds"] as? [String] ?? [],
-                icons: args["icons"] as? [String: FlutterStandardTypedData]
-            )
+            let add = args["add"] as? [[String: Any]] ?? []
+            let update = args["update"] as? [[String: Any]] ?? []
+            let removeIds = args["removeIds"] as? [String] ?? []
+            let icons = args["icons"] as? [String: FlutterStandardTypedData]
+            if let ctx = mountedContext {
+                ctx.markerManager.sync(add: add, update: update, removeIds: removeIds, icons: icons)
+            } else {
+                if let icons = icons {
+                    for (k, v) in icons {
+                        pendingSpec?.icons[k] = v
+                    }
+                }
+                pendingSpec?.markers.sync(add: add, update: update, removeIds: removeIds)
+            }
             result(nil)
 
         case "polylines#sync":
-            overlayManager.syncPolylines(
-                add: args["add"] as? [[String: Any]] ?? [],
-                update: args["update"] as? [[String: Any]] ?? [],
-                removeIds: args["removeIds"] as? [String] ?? []
-            )
+            let add = args["add"] as? [[String: Any]] ?? []
+            let update = args["update"] as? [[String: Any]] ?? []
+            let removeIds = args["removeIds"] as? [String] ?? []
+            if let ctx = mountedContext {
+                ctx.overlayManager.syncPolylines(add: add, update: update, removeIds: removeIds)
+            } else {
+                pendingSpec?.polylines.sync(add: add, update: update, removeIds: removeIds)
+            }
             result(nil)
 
         case "circles#sync":
-            overlayManager.syncCircles(
-                add: args["add"] as? [[String: Any]] ?? [],
-                update: args["update"] as? [[String: Any]] ?? [],
-                removeIds: args["removeIds"] as? [String] ?? []
-            )
+            let add = args["add"] as? [[String: Any]] ?? []
+            let update = args["update"] as? [[String: Any]] ?? []
+            let removeIds = args["removeIds"] as? [String] ?? []
+            if let ctx = mountedContext {
+                ctx.overlayManager.syncCircles(add: add, update: update, removeIds: removeIds)
+            } else {
+                pendingSpec?.circles.sync(add: add, update: update, removeIds: removeIds)
+            }
             result(nil)
 
         case "polygons#sync":
-            overlayManager.syncPolygons(
-                add: args["add"] as? [[String: Any]] ?? [],
-                update: args["update"] as? [[String: Any]] ?? [],
-                removeIds: args["removeIds"] as? [String] ?? []
-            )
+            let add = args["add"] as? [[String: Any]] ?? []
+            let update = args["update"] as? [[String: Any]] ?? []
+            let removeIds = args["removeIds"] as? [String] ?? []
+            if let ctx = mountedContext {
+                ctx.overlayManager.syncPolygons(add: add, update: update, removeIds: removeIds)
+            } else {
+                pendingSpec?.polygons.sync(add: add, update: update, removeIds: removeIds)
+            }
             result(nil)
 
         case "map#setOptions":
-            applyOptions(args, forceSyncConfiguration: false)
+            let configChanged = updateStoredOptions(from: args)
+            if let ctx = mountedContext {
+                syncStoredOptions(to: ctx.mapView, forceSyncConfiguration: configChanged)
+            }
             result(nil)
 
         case "map#dispose":
@@ -448,35 +814,54 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         }
     }
 
-    private func applyOptions(_ args: [String: Any], forceSyncConfiguration: Bool) {
+    @discardableResult
+    private func updateStoredOptions(from args: [String: Any]) -> Bool {
         if let isDark = args["isDark"] as? Bool {
-            mapView.overrideUserInterfaceStyle = isDark ? .dark : .light
+            currentIsDark = isDark
         }
         if let myLocationEnabled = args["myLocationEnabled"] as? Bool {
-            mapView.showsUserLocation = myLocationEnabled
+            currentMyLocationEnabled = myLocationEnabled
+        }
+        if let bottomInset = (args["attributionBottomInset"] as? NSNumber)?.doubleValue {
+            currentAttributionBottomInset = bottomInset
         }
 
-        var needSyncConfig = forceSyncConfiguration
+        var configChanged = false
         if let showTraffic = args["showTraffic"] as? Bool, showTraffic != currentShowTraffic {
             currentShowTraffic = showTraffic
-            needSyncConfig = true
+            configChanged = true
         }
         if let mapStyle = args["mapStyle"] as? String, mapStyle != currentMapStyle {
             currentMapStyle = mapStyle
-            needSyncConfig = true
+            configChanged = true
         }
-        if needSyncConfig {
-            syncMapConfiguration()
-        }
+        return configChanged
+    }
 
-        if let bottomInset = (args["attributionBottomInset"] as? NSNumber)?.doubleValue {
-            // 仅设置静态水印底边距，不随瞬时 moveCamera 变化
+    private func syncStoredOptions(to mapView: MKMapView, forceSyncConfiguration: Bool) {
+        if let isDark = currentIsDark {
+            let targetStyle: UIUserInterfaceStyle = isDark ? .dark : .light
+            if mapView.overrideUserInterfaceStyle != targetStyle {
+                mapView.overrideUserInterfaceStyle = targetStyle
+            }
+        }
+        if let myLocationEnabled = currentMyLocationEnabled,
+           mapView.showsUserLocation != myLocationEnabled {
+            mapView.showsUserLocation = myLocationEnabled
+        }
+        if forceSyncConfiguration {
+            syncMapConfiguration(on: mapView)
+        }
+        if let bottomInset = currentAttributionBottomInset {
             let clampedBottom = max(0.0, CGFloat(bottomInset))
-            mapView.layoutMargins = UIEdgeInsets(top: 0, left: 0, bottom: clampedBottom, right: 0)
+            let targetMargins = UIEdgeInsets(top: 0, left: 0, bottom: clampedBottom, right: 0)
+            if mapView.layoutMargins != targetMargins {
+                mapView.layoutMargins = targetMargins
+            }
         }
     }
 
-    private func syncMapConfiguration() {
+    private func syncMapConfiguration(on mapView: MKMapView) {
         if #available(iOS 16.0, *) {
             if currentMapStyle == "satellite" {
                 if currentShowTraffic {
@@ -507,31 +892,43 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         isDisposed = true
         trailingMoveWorkItem?.cancel()
         trailingMoveWorkItem = nil
-        coldStartRecoveryWorkItem?.cancel()
-        coldStartRecoveryWorkItem = nil
-        pendingCameraAction = nil
-        lastProgrammaticCameraAction = nil
-        lastProgrammaticRequestedZoom = nil
+        pendingSpec = nil
         containerView.onValidLayout = nil
         channel.setMethodCallHandler(nil)
-        if let tap = tapGesture {
-            mapView.removeGestureRecognizer(tap)
-            tapGesture = nil
+
+        if !pendingReadyResults.isEmpty {
+            let callbacks = pendingReadyResults
+            pendingReadyResults.removeAll()
+            for cb in callbacks {
+                cb(nil)
+            }
         }
-        mapView.delegate = nil
-        mapView.showsUserLocation = false
-        mapView.removeAnnotations(mapView.annotations)
-        mapView.removeOverlays(mapView.overlays)
-        markerManager.clearInstanceResources()
-        overlayManager.clearInstanceResources()
+
+        if let ctx = mountedContext {
+            mountedContext = nil
+            if let tap = tapGesture {
+                ctx.mapView.removeGestureRecognizer(tap)
+                tapGesture = nil
+            }
+            ctx.mapView.delegate = nil
+            ctx.mapView.showsUserLocation = false
+            ctx.mapView.removeAnnotations(ctx.mapView.annotations)
+            ctx.mapView.removeOverlays(ctx.mapView.overlays)
+            ctx.markerManager.clearInstanceResources()
+            ctx.overlayManager.clearInstanceResources()
+        }
     }
 
     // MARK: - 手势与点击回调
 
     @objc private func handleMapTap(_ recognizer: UITapGestureRecognizer) {
-        guard !isDisposed, recognizer.state == .ended else { return }
-        let point = recognizer.location(in: mapView)
-        let coord = mapView.convert(point, toCoordinateFrom: mapView)
+        guard !isDisposed,
+              recognizer.state == .ended,
+              let ctx = mountedContext else {
+            return
+        }
+        let point = recognizer.location(in: ctx.mapView)
+        let coord = ctx.mapView.convert(point, toCoordinateFrom: ctx.mapView)
         channel.invokeMethod("event#onTap", arguments: [
             "lat": coord.latitude,
             "lng": coord.longitude
@@ -539,6 +936,10 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // 任何真实用户触摸均立即移交相机控制权，绝不与用户抢镜头
+        cameraOwnership = .userControlled
+
+        let mapView = mountedContext?.mapView
         var currentView: UIView? = touch.view
         while let v = currentView {
             if v is MKAnnotationView || v is UIControl {
@@ -553,8 +954,6 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             currentView = v.superview
         }
         lastUserTouchTimestamp = CACurrentMediaTime()
-        coldStartRecoveryWorkItem?.cancel()
-        coldStartRecoveryWorkItem = nil
         return true
     }
 
@@ -566,6 +965,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     private func hasActiveUserMapGesture() -> Bool {
+        guard let mapView = mountedContext?.mapView else { return false }
         func check(_ view: UIView) -> Bool {
             if let recognizers = view.gestureRecognizers {
                 for r in recognizers where r !== tapGesture {
@@ -585,67 +985,184 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     // MARK: - MKMapViewDelegate
 
     func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
-        let recentlyTouched = (CACurrentMediaTime() - lastUserTouchTimestamp) < 0.35
-        let isUserInitiated = hasValidLayout &&
+        let recentlyTouched = lastUserTouchTimestamp > 0 &&
+            (CACurrentMediaTime() - lastUserTouchTimestamp) < 0.35
+        let isUserInitiated = mountedContext != nil &&
             (hasActiveUserMapGesture() || (!isInvokingProgrammaticAPI && recentlyTouched))
+
         if isUserInitiated {
-            programmaticTransitionDepth = 0
+            cameraOwnership = .userControlled
+            apiTransitionDepth = 0
+            systemTransitionDepth = 0
             lastCameraMoveHasGesture = true
+        } else if isInvokingProgrammaticAPI {
+            apiTransitionSeq &+= 1
+            apiTransitionDepth += 1
+            lastCameraMoveHasGesture = false
+        } else if case .animatingApi = cameraOwnership, apiTransitionDepth == 0 {
+            // 兼容 CoreAnimation 事务尾延迟触发的编程动画起点通知
+            apiTransitionSeq &+= 1
+            apiTransitionDepth += 1
+            lastCameraMoveHasGesture = false
         } else {
-            programmaticTransitionDepth += 1
+            systemTransitionDepth += 1
             lastCameraMoveHasGesture = false
         }
     }
 
     func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
-        guard !isDisposed else { return }
+        guard !isDisposed, mountedContext != nil else { return }
         if hasActiveUserMapGesture() {
-            programmaticTransitionDepth = 0
+            cameraOwnership = .userControlled
+            apiTransitionDepth = 0
+            systemTransitionDepth = 0
             lastCameraMoveHasGesture = true
         }
-        emitCameraMoveThrottled()
+
+        // 守卫态下若发生纯系统自发区域跳变，抑制中间脏帧向 Dart 泄漏
+        if !lastCameraMoveHasGesture,
+           apiTransitionDepth == 0,
+           systemTransitionDepth > 0,
+           case let .guarding(_, applied, _) = cameraOwnership,
+           applied.hasSignificantDrift(on: mapView) {
+            return
+        }
+
+        emitCameraMoveThrottled(for: mapView)
     }
 
     func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
-        guard !isDisposed else { return }
+        guard !isDisposed, mountedContext != nil else { return }
         trailingMoveWorkItem?.cancel()
         trailingMoveWorkItem = nil
 
-        let effectiveHasGesture = (programmaticTransitionDepth == 0) && lastCameraMoveHasGesture
-        if programmaticTransitionDepth > 0 {
-            programmaticTransitionDepth -= 1
+        let wasApiTransition = apiTransitionDepth > 0
+        let wasSystemTransition = !wasApiTransition && systemTransitionDepth > 0
+        let effectiveHasGesture = !wasApiTransition && !wasSystemTransition && lastCameraMoveHasGesture
+
+        if apiTransitionDepth > 0 {
+            apiTransitionDepth -= 1
+        } else if systemTransitionDepth > 0 {
+            systemTransitionDepth -= 1
         }
-        if programmaticTransitionDepth == 0 {
+        if apiTransitionDepth == 0 && systemTransitionDepth == 0 {
             lastCameraMoveHasGesture = false
         }
 
-        // 若冷启动阶段 MapKit 内部复位到中国/世界级视野（zoom < 5.5）且用户从未触碰地图，自动补发一次初始定位
-        if !effectiveHasGesture,
-           lastUserTouchTimestamp == 0,
-           coldStartRecoveryCount < 2,
-           let requestedZoom = lastProgrammaticRequestedZoom,
-           requestedZoom >= 8.0,
-           AppleMapCameraHelper.currentZoom(for: mapView) < 5.5 {
-            DispatchQueue.main.async { [weak self] in
-                self?.recoverColdStartWorldZoomIfNeeded()
+        if effectiveHasGesture {
+            cameraOwnership = .userControlled
+        } else if wasApiTransition && apiTransitionDepth == 0 {
+            // 编程接口动画正常落停：校验未被系统世界级重置劫持后，以动画终态刷新守卫快照
+            if case let .animatingApi(spec, corrections) = cameraOwnership {
+                if spec.isGrosslyViolated(by: mapView), corrections < Self.maxGuardCorrections {
+                    debugLog("[CameraGuard] API animation hijacked by system reset (liveZoom=\(AppleMapCameraHelper.currentZoom(for: mapView))), re-applying spec (#\(corrections + 1))")
+                    recoverGuardedSpec(
+                        on: mapView,
+                        spec: spec,
+                        nextCorrections: corrections + 1,
+                        emitIfSilent: true
+                    )
+                    return
+                }
+                let landed = AppliedCameraSnapshot.capture(from: mapView)
+                cameraOwnership = .guarding(spec: spec, applied: landed, corrections: corrections)
+                debugLog("[CameraGuard] API transition settled at zoom=\(landed.zoom)")
+            }
+        } else if wasSystemTransition && !effectiveHasGesture {
+            // 纯系统自发区域变更：若偏离已落盘快照，静默拦截并重放权威 spec，不向业务层泄漏脏帧
+            switch cameraOwnership {
+            case let .guarding(spec, applied, corrections):
+                if applied.hasSignificantDrift(on: mapView), corrections < Self.maxGuardCorrections {
+                    debugLog("[CameraGuard] Intercepted unsolicited system drift (liveZoom=\(AppleMapCameraHelper.currentZoom(for: mapView)), expected=\(applied.zoom)), restoring (#\(corrections + 1))")
+                    recoverGuardedSpec(
+                        on: mapView,
+                        spec: spec,
+                        nextCorrections: corrections + 1,
+                        emitIfSilent: false
+                    )
+                    return
+                }
+            case let .animatingApi(spec, corrections):
+                if spec.isGrosslyViolated(by: mapView), corrections < Self.maxGuardCorrections {
+                    debugLog("[CameraGuard] Intercepted system override during pending API transition, restoring (#\(corrections + 1))")
+                    recoverGuardedSpec(
+                        on: mapView,
+                        spec: spec,
+                        nextCorrections: corrections + 1,
+                        emitIfSilent: true
+                    )
+                    return
+                }
+            case .userControlled:
+                break
             }
         }
 
-        let payload = currentCameraPayload(hasGesture: effectiveHasGesture)
-        // 补发精确终态帧，彻底消除节流尾帧偏差
+        let payload = currentCameraPayload(for: mapView, hasGesture: effectiveHasGesture)
         channel.invokeMethod("event#onCameraMove", arguments: payload)
         channel.invokeMethod("event#onCameraMoveEnd", arguments: payload)
+    }
+
+    func mapViewDidFinishRenderingMap(_ mapView: MKMapView, fullyRendered: Bool) {
+        guard !hasLoggedFirstRender else { return }
+        hasLoggedFirstRender = true
+        debugLog("[Lifecycle] First tile render completed (fullyRendered=\(fullyRendered), zoom=\(AppleMapCameraHelper.currentZoom(for: mapView)))")
+    }
+
+    private func recoverGuardedSpec(
+        on mapView: MKMapView,
+        spec: CameraSpec,
+        nextCorrections: Int,
+        emitIfSilent: Bool
+    ) {
+        let preSeq = apiTransitionSeq
+        performProgrammaticMove {
+            spec.apply(to: mapView, animated: false)
+        }
+        let restored = AppliedCameraSnapshot.capture(from: mapView)
+        cameraOwnership = .guarding(spec: spec, applied: restored, corrections: nextCorrections)
+
+        if emitIfSilent, apiTransitionSeq == preSeq, !restored.hasSignificantDrift(on: mapView) {
+            emitSettledProgrammaticPayload(for: mapView)
+        }
+
+        // 若在 delegate 回调栈内重入调用被 MapKit 延后或吞掉，下一主线程周期做一次干净栈兜底校验
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  !self.isDisposed,
+                  let ctx = self.mountedContext,
+                  ctx.mapView === mapView,
+                  case let .guarding(activeSpec, activeApplied, activeCorrections) = self.cameraOwnership,
+                  activeApplied.hasSignificantDrift(on: mapView) else {
+                return
+            }
+            let innerPreSeq = self.apiTransitionSeq
+            self.performProgrammaticMove {
+                activeSpec.apply(to: mapView, animated: false)
+            }
+            let settled = AppliedCameraSnapshot.capture(from: mapView)
+            self.cameraOwnership = .guarding(
+                spec: activeSpec,
+                applied: settled,
+                corrections: activeCorrections
+            )
+            if emitIfSilent, self.apiTransitionSeq == innerPreSeq {
+                self.emitSettledProgrammaticPayload(for: mapView)
+            }
+        }
     }
 
     func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
         if annotation is MKUserLocation {
             return nil
         }
-        return markerManager.annotationView(for: mapView, annotation: annotation)
+        return mountedContext?.markerManager.annotationView(for: mapView, annotation: annotation)
     }
 
     func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
-        guard !isDisposed else { return }
+        guard !isDisposed, mountedContext != nil else { return }
+        cameraOwnership = .userControlled
+
         if let cluster = view.annotation as? MKClusterAnnotation {
             mapView.deselectAnnotation(cluster, animated: false)
             let coordinates = cluster.memberAnnotations.map(\.coordinate)
@@ -654,8 +1171,6 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                 ($0 as? CnMapPointAnnotation)?.markerId
             }
 
-            // 计算聚合内成员坐标包围盒对角跨度（米）：同小区/同坐标或已接近最大缩放时
-            // 继续 fitBounds(maxZoom: 16.5) 无法散开聚合球，改为透传成员 ID 给宿主弹列表
             var minX = Double.greatestFiniteMagnitude
             var maxX = -Double.greatestFiniteMagnitude
             var minY = Double.greatestFiniteMagnitude
@@ -690,7 +1205,6 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             return
         }
         guard let model = view.annotation as? CnMapPointAnnotation else { return }
-        // 立即取消选中态，保证同一标点可重复点击
         mapView.deselectAnnotation(model, animated: false)
         channel.invokeMethod("event#onMarkerTap", arguments: [
             "markerId": model.markerId
@@ -698,27 +1212,38 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-        overlayManager.renderer(for: overlay)
+        guard let ctx = mountedContext else {
+            return MKOverlayRenderer(overlay: overlay)
+        }
+        return ctx.overlayManager.renderer(for: overlay)
     }
 
-    private func emitCameraMoveThrottled() {
-        let effectiveHasGesture = (programmaticTransitionDepth == 0) && lastCameraMoveHasGesture
+    private func emitCameraMoveThrottled(for mapView: MKMapView) {
+        let effectiveHasGesture = (apiTransitionDepth == 0) &&
+            (systemTransitionDepth == 0) &&
+            lastCameraMoveHasGesture
         let now = CACurrentMediaTime()
         let elapsed = now - lastMoveEmitTimestamp
         if elapsed >= minMoveEmitInterval {
             trailingMoveWorkItem?.cancel()
             trailingMoveWorkItem = nil
             lastMoveEmitTimestamp = now
-            let payload = currentCameraPayload(hasGesture: effectiveHasGesture)
+            let payload = currentCameraPayload(for: mapView, hasGesture: effectiveHasGesture)
             channel.invokeMethod("event#onCameraMove", arguments: payload)
         } else if trailingMoveWorkItem == nil {
             let delay = minMoveEmitInterval - elapsed
             let item = DispatchWorkItem { [weak self] in
-                guard let self = self, !self.isDisposed else { return }
+                guard let self = self,
+                      !self.isDisposed,
+                      let ctx = self.mountedContext else {
+                    return
+                }
                 self.trailingMoveWorkItem = nil
                 self.lastMoveEmitTimestamp = CACurrentMediaTime()
-                let hasGest = (self.programmaticTransitionDepth == 0) && self.lastCameraMoveHasGesture
-                let payload = self.currentCameraPayload(hasGesture: hasGest)
+                let hasGest = (self.apiTransitionDepth == 0) &&
+                    (self.systemTransitionDepth == 0) &&
+                    self.lastCameraMoveHasGesture
+                let payload = self.currentCameraPayload(for: ctx.mapView, hasGesture: hasGest)
                 self.channel.invokeMethod("event#onCameraMove", arguments: payload)
             }
             trailingMoveWorkItem = item
@@ -726,7 +1251,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         }
     }
 
-    private func currentCameraPayload(hasGesture: Bool) -> [String: Any] {
+    private func currentCameraPayload(for mapView: MKMapView, hasGesture: Bool) -> [String: Any] {
         let center = mapView.centerCoordinate
         return [
             "lat": center.latitude,

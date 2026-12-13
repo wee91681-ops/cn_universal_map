@@ -146,11 +146,15 @@ class _AppleMapPlatformWidget extends StatefulWidget {
 class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
   MethodChannel? _channel;
   _AppleMapControllerBackend? _backend;
+  bool _isNativeReady = false;
   bool _disposed = false;
 
   /// 纯 Dart 标点点击回调表（O(1) 更新，永不触发原生同步）。
   final Map<String, VoidCallback?> _markerTapHandlers =
       <String, VoidCallback?>{};
+
+  /// 已同步至原生层的地图选项快照（确保握手等待窗口内 options 变更绝不丢失）。
+  late _OptionsRenderSnapshot _syncedOptions;
 
   /// 已同步至原生层的标点渲染快照（按 id 索引，仅含影响视觉渲染的 WGS-84 属性）。
   final Map<String, _MarkerRenderSnapshot> _syncedMarkers =
@@ -187,6 +191,7 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
   }
 
   Map<String, dynamic> _buildCreationParams() {
+    _syncedOptions = _OptionsRenderSnapshot.fromWidget(widget);
     final initialGcj =
         CoordTransform.wgs84ToGcj02(widget.initialCameraPosition.target);
 
@@ -261,13 +266,41 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
     final channel = widget.channelFactory(viewId);
     _channel = channel;
     channel.setMethodCallHandler(_handleNativeCall);
+    unawaited(_completeNativeHandshake(channel));
+  }
 
+  Future<void> _completeNativeHandshake(MethodChannel channel) async {
+    Map<dynamic, dynamic>? readyPayload;
+    try {
+      final raw = await channel.invokeMethod<dynamic>('map#waitForReady');
+      if (raw is Map) {
+        readyPayload = raw;
+      }
+    } catch (error, stackTrace) {
+      CnUniversalMap.log(
+        MapLogLevel.warning,
+        '[AppleMapAdapter] map#waitForReady 握手失败',
+        error,
+        stackTrace,
+      );
+      return;
+    }
+
+    if (_disposed || !mounted || !identical(_channel, channel)) return;
+    // 若原生容器在获得有效布局前已被销毁，返回 null，安全中止就绪流程
+    if (readyPayload == null) return;
+
+    _isNativeReady = true;
     final backend = _AppleMapControllerBackend(channel: channel);
     _backend = backend;
+
+    // 1. 先按确定性顺序补齐等待窗口内发生的所有属性变更（options + 4 类覆盖物）
+    _syncAllChangesSync();
+
+    // 2. 挂载控制器后端（自动重放等待期间缓冲的最新相机指令）
     widget.controller?.attachBackend(backend);
 
-    // 若在 initState -> onPlatformViewCreated 间隙组件已更新，立即同步原子补做一次增量对齐
-    _syncAllChangesSync();
+    // 3. 通知宿主地图已完成真实非零布局且初始相机已落盘
     widget.onMapReady?.call();
   }
 
@@ -278,48 +311,30 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
 
     if (!identical(oldWidget.controller, widget.controller)) {
       final backend = _backend;
-      if (backend != null) {
+      if (backend != null && _isNativeReady) {
         oldWidget.controller?.detachBackend(backend);
         widget.controller?.attachBackend(backend);
       }
     }
 
-    if (_channel == null) return;
-
-    final optionsDelta = <String, dynamic>{};
-    if (oldWidget.isDark != widget.isDark) {
-      optionsDelta['isDark'] = widget.isDark;
-    }
-    if (oldWidget.myLocationEnabled != widget.myLocationEnabled) {
-      optionsDelta['myLocationEnabled'] = widget.myLocationEnabled;
-    }
-    if (oldWidget.showTraffic != widget.showTraffic) {
-      optionsDelta['showTraffic'] = widget.showTraffic;
-    }
-    if (oldWidget.mapStyle != widget.mapStyle) {
-      optionsDelta['mapStyle'] = widget.mapStyle.name;
-    }
-    if (oldWidget.attributionBottomInset != widget.attributionBottomInset) {
-      optionsDelta['attributionBottomInset'] = widget.attributionBottomInset;
-    }
-
-    if (optionsDelta.isNotEmpty) {
-      unawaited(_safeInvoke('map#setOptions', optionsDelta));
-    }
-
+    if (!_isNativeReady || _channel == null) return;
     _syncAllChangesSync();
   }
 
-  /// 在单帧同步栈内原子完成全部 4 类图层的快照 Diff 与状态更新，并按确定性顺序写入 FIFO 通道，
-  /// 彻底消除跨帧 `await` 挂起导致的状态交错竞态。
+  /// 在单帧同步栈内原子完成地图选项与全部 4 类图层的快照 Diff 与状态更新，并按确定性顺序写入 FIFO 通道，
+  /// 彻底消除跨帧 `await` 挂起导致的状态交错竞态与握手窗口属性丢失。
   void _syncAllChangesSync() {
-    if (_channel == null || _disposed) return;
+    if (!_isNativeReady || _channel == null || _disposed) return;
 
+    final optionsPayload = _computeOptionsDiffPayload();
     final markersPayload = _computeMarkersDiffPayload();
     final polylinesPayload = _computePolylinesDiffPayload();
     final circlesPayload = _computeCirclesDiffPayload();
     final polygonsPayload = _computePolygonsDiffPayload();
 
+    if (optionsPayload != null) {
+      unawaited(_safeInvoke('map#setOptions', optionsPayload));
+    }
     if (markersPayload != null) {
       unawaited(_safeInvoke('markers#sync', markersPayload));
     }
@@ -332,6 +347,23 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
     if (polygonsPayload != null) {
       unawaited(_safeInvoke('polygons#sync', polygonsPayload));
     }
+  }
+
+  Map<String, dynamic>? _computeOptionsDiffPayload() {
+    final next = _OptionsRenderSnapshot.fromWidget(widget);
+    final prev = _syncedOptions;
+    if (prev == next) return null;
+    _syncedOptions = next;
+
+    return <String, dynamic>{
+      if (prev.isDark != next.isDark) 'isDark': next.isDark,
+      if (prev.myLocationEnabled != next.myLocationEnabled)
+        'myLocationEnabled': next.myLocationEnabled,
+      if (prev.showTraffic != next.showTraffic) 'showTraffic': next.showTraffic,
+      if (prev.mapStyle != next.mapStyle) 'mapStyle': next.mapStyle.name,
+      if (prev.attributionBottomInset != next.attributionBottomInset)
+        'attributionBottomInset': next.attributionBottomInset,
+    };
   }
 
   Map<String, dynamic>? _computeMarkersDiffPayload() {
@@ -566,7 +598,7 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
-    if (_disposed) return null;
+    if (_disposed || !_isNativeReady) return null;
     final args = call.arguments;
     if (args is! Map) return null;
 
@@ -639,6 +671,7 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
   @override
   void dispose() {
     _disposed = true;
+    _isNativeReady = false;
     final backend = _backend;
     final channel = _channel;
     _backend = null;
@@ -774,6 +807,54 @@ class _AppleMapControllerBackend implements MapControllerBackend {
   void dispose() {
     _disposed = true;
   }
+}
+
+/// 地图选项渲染快照，保证原生握手等待窗口内的任何选项变更均可原子对比补发。
+@immutable
+class _OptionsRenderSnapshot {
+  final bool isDark;
+  final bool myLocationEnabled;
+  final bool showTraffic;
+  final MapStyle mapStyle;
+  final double attributionBottomInset;
+
+  const _OptionsRenderSnapshot({
+    required this.isDark,
+    required this.myLocationEnabled,
+    required this.showTraffic,
+    required this.mapStyle,
+    required this.attributionBottomInset,
+  });
+
+  factory _OptionsRenderSnapshot.fromWidget(_AppleMapPlatformWidget w) {
+    return _OptionsRenderSnapshot(
+      isDark: w.isDark,
+      myLocationEnabled: w.myLocationEnabled,
+      showTraffic: w.showTraffic,
+      mapStyle: w.mapStyle,
+      attributionBottomInset: w.attributionBottomInset,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is _OptionsRenderSnapshot &&
+        other.isDark == isDark &&
+        other.myLocationEnabled == myLocationEnabled &&
+        other.showTraffic == showTraffic &&
+        other.mapStyle == mapStyle &&
+        other.attributionBottomInset == attributionBottomInset;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        isDark,
+        myLocationEnabled,
+        showTraffic,
+        mapStyle,
+        attributionBottomInset,
+      );
 }
 
 /// 仅记录影响原生渲染的标点属性快照（彻底排除 `onTap` 闭包与 `child` Widget）。

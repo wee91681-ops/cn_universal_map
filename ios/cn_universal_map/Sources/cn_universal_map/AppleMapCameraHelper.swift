@@ -55,23 +55,14 @@ enum AppleMapCameraHelper {
             .truncatingRemainder(dividingBy: 360.0)
 
         let mapPointsPerPt = MKMapSize.world.width / (tileSizePt * pow(2.0, targetZoom))
-        let deltaS = (bottomOverlayHeight - topOverlayHeight) * 0.5
-        let basePoint = MKMapPoint(target)
-
-        let shiftedPoint: MKMapPoint
-        if abs(deltaS) > 0.5 {
-            let rad = normalizedHeading * .pi / 180.0
-            let shiftedX = basePoint.x - deltaS * sin(rad) * mapPointsPerPt
-            let shiftedY = basePoint.y + deltaS * cos(rad) * mapPointsPerPt
-            shiftedPoint = MKMapPoint(
-                x: min(max(shiftedX, 0.0), MKMapSize.world.width),
-                y: min(max(shiftedY, 0.0), MKMapSize.world.height)
-            )
-        } else {
-            shiftedPoint = basePoint
-        }
-
-        let shiftedCoord = shiftedPoint.coordinate
+        let shiftedCoord = visualShiftedCoordinate(
+            target: target,
+            targetZoom: targetZoom,
+            heading: normalizedHeading,
+            topOverlayHeight: topOverlayHeight,
+            bottomOverlayHeight: bottomOverlayHeight
+        )
+        let shiftedPoint = MKMapPoint(shiftedCoord)
 
         // 正北朝向且当前无旋转时直接使用 MKMapRect 精确定位（100% 亚像素对齐 Web Mercator）
         if abs(normalizedHeading) < 0.01 && abs(mapView.camera.heading) < 0.01 {
@@ -188,6 +179,37 @@ enum AppleMapCameraHelper {
         let metersPerPt = mapPointsPerPt / pointsPerMeter
         let visibleHeightMeters = Double(mapView.bounds.height) * metersPerPt
         return max(visibleHeightMeters / (2.0 * defaultFovHalfTan), 50.0)
+    }
+
+    static func clampZoomValue(_ zoom: Double) -> Double {
+        clampZoom(zoom)
+    }
+
+    /// 计算考虑上下遮挡区与旋转角后的视觉居中地理坐标。
+    static func visualShiftedCoordinate(
+        target: CLLocationCoordinate2D,
+        targetZoom: Double,
+        heading: CLLocationDirection,
+        topOverlayHeight: Double,
+        bottomOverlayHeight: Double
+    ) -> CLLocationCoordinate2D {
+        let clampedZoom = clampZoom(targetZoom)
+        let normalizedHeading = ((heading.truncatingRemainder(dividingBy: 360.0)) + 360.0)
+            .truncatingRemainder(dividingBy: 360.0)
+        let mapPointsPerPt = MKMapSize.world.width / (tileSizePt * pow(2.0, clampedZoom))
+        let deltaS = (bottomOverlayHeight - topOverlayHeight) * 0.5
+        let basePoint = MKMapPoint(target)
+        guard abs(deltaS) > 0.5 else {
+            return target
+        }
+        let rad = normalizedHeading * .pi / 180.0
+        let shiftedX = basePoint.x - deltaS * sin(rad) * mapPointsPerPt
+        let shiftedY = basePoint.y + deltaS * cos(rad) * mapPointsPerPt
+        let clampedPoint = MKMapPoint(
+            x: min(max(shiftedX, 0.0), MKMapSize.world.width),
+            y: min(max(shiftedY, 0.0), MKMapSize.world.height)
+        )
+        return clampedPoint.coordinate
     }
 
     private static func clampZoom(_ zoom: Double) -> Double {

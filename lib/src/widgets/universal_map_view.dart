@@ -23,6 +23,11 @@ class UniversalMapView extends StatefulWidget {
   final CameraCallback? onCameraMoveEnd;
   final TapCallback? onTap;
   final ClusterTapCallback? onClusterTap;
+
+  /// 地图视图几何与相机模型真正就绪回调（iOS 与 Android 双端契约严格对齐）：
+  /// - 触发时底层视图已完成有效非零尺寸布局，且 `initialCameraPosition` 已同步落盘；
+  /// - `controller` 已完成后端挂载（此前排队的相机指令已重放），`pointToLatLng` 立即可用；
+  /// - 不阻塞等待网络瓦片渲染完成，飞行模式或弱网环境下同样即时触发。
   final VoidCallback? onMapReady;
 
   /// 是否显示用户当前位置蓝点。

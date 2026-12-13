@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cn_universal_map/cn_universal_map.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -11,15 +13,32 @@ void main() {
     const channelName = '${AppleMapAdapter.channelPrefix}$viewId';
     late List<MethodCall> outgoingCalls;
     late Map<String, dynamic> capturedCreationParams;
+    Future<Map<String, dynamic>?> Function()? waitForReadyOverride;
 
     setUp(() {
       outgoingCalls = <MethodCall>[];
       capturedCreationParams = <String, dynamic>{};
+      waitForReadyOverride = null;
 
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(const MethodChannel(channelName),
               (MethodCall call) async {
         outgoingCalls.add(call);
+        if (call.method == 'map#waitForReady') {
+          if (waitForReadyOverride != null) {
+            return waitForReadyOverride!();
+          }
+          final gcj =
+              CoordTransform.wgs84ToGcj02(const LatLng(30.9768, 104.2824));
+          return <String, dynamic>{
+            'lat': gcj.latitude,
+            'lng': gcj.longitude,
+            'zoom': 15.0,
+            'bearing': 0.0,
+            'tilt': 0.0,
+            'hasGesture': false,
+          };
+        }
         if (call.method == 'camera#pointToLatLng') {
           final gcj =
               CoordTransform.wgs84ToGcj02(const LatLng(30.9768, 104.2824));
@@ -397,6 +416,165 @@ void main() {
           receivedClusterIds,
           equals(['hall_bubble_101', 'hall_bubble_102']),
         );
+      },
+    );
+
+    testWidgets(
+      'map#waitForReady 握手完成前抑制早期事件并缓冲 options/图层/相机指令，就绪瞬间 5 路原子补齐并精确触发一次 onMapReady',
+      (WidgetTester tester) async {
+        final adapter = createTestableAdapter();
+        final controller = UniversalMapController();
+        final readyCompleter = Completer<Map<String, dynamic>?>();
+        waitForReadyOverride = () => readyCompleter.future;
+
+        var readyCount = 0;
+        CameraPosition? receivedEnd;
+        const wgsInitial = LatLng(30.9768, 104.2824);
+        const wgsMoved = LatLng(30.6586, 104.0648);
+
+        Widget buildHost({
+          bool isDark = false,
+          double attributionBottomInset = 120.0,
+          Set<MapMarker> markers = const {},
+        }) {
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: UniversalMapView(
+              adapterOverride: adapter,
+              controller: controller,
+              initialCameraPosition: const CameraPosition(
+                target: wgsInitial,
+                zoom: 14.5,
+              ),
+              isDark: isDark,
+              attributionBottomInset: attributionBottomInset,
+              markers: markers,
+              onMapReady: () => readyCount += 1,
+              onCameraMoveEnd: (pos) => receivedEnd = pos,
+            ),
+          );
+        }
+
+        await tester.pumpWidget(buildHost());
+        await tester.pump();
+
+        // 1. 已发起 map#waitForReady，但原生尚未完成首次有效布局 -> onMapReady 绝不提前触发
+        expect(
+          outgoingCalls.map((c) => c.method).toList(),
+          equals(['map#waitForReady']),
+        );
+        expect(readyCount, equals(0));
+        expect(controller.isAttached, isFalse);
+
+        // 2. 握手完成前若原生异常发来早期相机事件（如退化视口 zoom=3.5），必须被适配器严格拦截
+        const codec = StandardMethodCodec();
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        await messenger.handlePlatformMessage(
+          channelName,
+          codec.encodeMethodCall(
+            const MethodCall('event#onCameraMoveEnd', {
+              'lat': 35.0,
+              'lng': 105.0,
+              'zoom': 3.5,
+              'hasGesture': false,
+            }),
+          ),
+          (_) {},
+        );
+        expect(receivedEnd, isNull);
+
+        // 3. 握手等待期间发生 options 更新（isDark + attributionBottomInset）、新增标点与 controller.moveCamera
+        outgoingCalls.clear();
+        final moveFuture = controller.moveCamera(
+          target: wgsMoved,
+          zoom: 15.0,
+          animated: false,
+        );
+        await tester.pumpWidget(
+          buildHost(
+            isDark: true,
+            attributionBottomInset: 240.0,
+            markers: const {
+              MapMarker(id: 'pending_m1', position: wgsMoved),
+            },
+          ),
+        );
+        await tester.pump();
+
+        // 等待期间严禁越过握手提前发送同步指令
+        expect(outgoingCalls, isEmpty);
+        expect(readyCount, equals(0));
+
+        // 4. 原生完成真实尺寸挂载并兑现握手
+        final gcjInitial = CoordTransform.wgs84ToGcj02(wgsInitial);
+        readyCompleter.complete(<String, dynamic>{
+          'lat': gcjInitial.latitude,
+          'lng': gcjInitial.longitude,
+          'zoom': 14.5,
+          'bearing': 0.0,
+          'tilt': 0.0,
+          'hasGesture': false,
+        });
+        await tester.pumpAndSettle();
+        await moveFuture;
+
+        // 5. 验证 options + 图层 + 排队相机指令按确定性顺序全量送达，且 onMapReady 精确触发 1 次
+        expect(readyCount, equals(1));
+        expect(controller.isAttached, isTrue);
+        expect(
+          outgoingCalls.map((c) => c.method).toList(),
+          equals(['map#setOptions', 'markers#sync', 'camera#move']),
+        );
+
+        final optArgs = outgoingCalls[0].arguments as Map;
+        expect(optArgs['isDark'], isTrue);
+        expect(optArgs['attributionBottomInset'], equals(240.0));
+
+        final markerArgs = outgoingCalls[1].arguments as Map;
+        expect((markerArgs['add'] as List).length, equals(1));
+
+        final moveArgs = outgoingCalls[2].arguments as Map;
+        final expectedMovedGcj = CoordTransform.wgs84ToGcj02(wgsMoved);
+        expect(moveArgs['lat'], closeTo(expectedMovedGcj.latitude, 1e-6));
+        expect(moveArgs['lng'], closeTo(expectedMovedGcj.longitude, 1e-6));
+        expect(moveArgs['animated'], isFalse);
+
+        controller.dispose();
+      },
+    );
+
+    testWidgets(
+      '原生尚未完成首次布局前提前卸载视图（握手返回 null），不误触发 onMapReady 且安全释放资源',
+      (WidgetTester tester) async {
+        final adapter = createTestableAdapter();
+        final readyCompleter = Completer<Map<String, dynamic>?>();
+        waitForReadyOverride = () => readyCompleter.future;
+
+        var readyCount = 0;
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: UniversalMapView(
+              adapterOverride: adapter,
+              initialCameraPosition: const CameraPosition(
+                target: LatLng(30.9768, 104.2824),
+                zoom: 15.0,
+              ),
+              onMapReady: () => readyCount += 1,
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(readyCount, equals(0));
+
+        // 页面快进快出立即卸载，原生 dispose 兑现 null
+        await tester.pumpWidget(const SizedBox.shrink());
+        readyCompleter.complete(null);
+        await tester.pumpAndSettle();
+
+        expect(readyCount, equals(0));
+        expect(outgoingCalls.any((c) => c.method == 'map#dispose'), isTrue);
       },
     );
   });
