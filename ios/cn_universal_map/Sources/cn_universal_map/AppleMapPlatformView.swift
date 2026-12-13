@@ -540,7 +540,17 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
-        guard !isDisposed, let model = view.annotation as? CnMapPointAnnotation else { return }
+        guard !isDisposed else { return }
+        if let cluster = view.annotation as? MKClusterAnnotation {
+            mapView.deselectAnnotation(cluster, animated: false)
+            let members = cluster.memberAnnotations
+            guard !members.isEmpty else { return }
+            performProgrammaticMove {
+                mapView.showAnnotations(members, animated: true)
+            }
+            return
+        }
+        guard let model = view.annotation as? CnMapPointAnnotation else { return }
         // 立即取消选中态，保证同一标点可重复点击
         mapView.deselectAnnotation(model, animated: false)
         channel.invokeMethod("event#onMarkerTap", arguments: [
