@@ -229,17 +229,101 @@ void main() {
         topOverlayHeight: 80,
         bottomOverlayHeight: 300,
       );
-      await tester.pump();
+      // 动画飞行途中（100ms < 260ms）尚未触发终态 onCameraMoveEnd
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(moveEndCount, equals(0));
+      // 动画自然走完（260ms）后精确派发 1 次 onCameraMoveEnd(hasGesture: false)
+      await tester.pumpAndSettle();
       expect(moveEndCount, equals(1));
       expect(lastProgrammaticEnd, isNotNull);
       expect(lastProgrammaticEnd!.hasGesture, isFalse);
 
       await controller.resetNorth();
-      await tester.pump();
+      await tester.pumpAndSettle();
       expect(moveEndCount, equals(2));
 
       controller.dispose();
     });
+
+    testWidgets(
+      'TileMapAdapter animated:false 瞬时落盘、新指令打断不发旧 MoveEnd、飞行途中卸载不触发 active Ticker 异常',
+      (WidgetTester tester) async {
+        final controller = UniversalMapController();
+        final spyProvider = _MemoryTestTileProvider();
+        final tileConfig = TileSourceConfig(
+          baseUrlTemplate: 'https://tiles.example.com/{z}/{x}/{y}.png',
+          coordSystem: TileCoordSystem.wgs84,
+          tileProviderOverride: spyProvider,
+        );
+
+        final settledPositions = <CameraPosition>[];
+
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: SizedBox(
+              width: 390,
+              height: 844,
+              child: UniversalMapView(
+                controller: controller,
+                tileSourceConfig: tileConfig,
+                initialCameraPosition: const CameraPosition(
+                  target: LatLng(30.6500, 104.0600),
+                  zoom: 14.0,
+                ),
+                onCameraMoveEnd: settledPositions.add,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1. animated: false 必须瞬时落盘，无需等待 260ms
+        await controller.moveCamera(
+          target: const LatLng(30.6600, 104.0700),
+          zoom: 15.0,
+          animated: false,
+        );
+        await tester.pump();
+        expect(settledPositions.length, equals(1));
+        expect(settledPositions.last.target.latitude, closeTo(30.6600, 1e-4));
+        expect(settledPositions.last.zoom, closeTo(15.0, 1e-4));
+
+        // 2. 启动第一段 animated:true 飞往 A，100ms 中途被第二段飞往 B 打断 -> 绝不派发 A 的停稳事件
+        settledPositions.clear();
+        await controller.moveCamera(
+          target: const LatLng(30.7000, 104.1000),
+          zoom: 16.0,
+          animated: true,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(settledPositions, isEmpty);
+
+        await controller.moveCamera(
+          target: const LatLng(30.6200, 104.0300),
+          zoom: 13.5,
+          animated: true,
+        );
+        await tester.pumpAndSettle();
+        expect(settledPositions.length, equals(1));
+        expect(settledPositions.single.target.latitude, closeTo(30.6200, 1e-4));
+        expect(settledPositions.single.zoom, closeTo(13.5, 1e-4));
+
+        // 3. 动画飞行至半途（120ms）直接销毁组件 -> 必须先 stop 再释放 Ticker，零异常且零残留回调
+        settledPositions.clear();
+        await controller.moveCamera(
+          target: const LatLng(30.8000, 104.2000),
+          zoom: 15.5,
+          animated: true,
+        );
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        expect(settledPositions, isEmpty);
+
+        controller.dispose();
+      },
+    );
 
     testWidgets('MarkerIconGenerator 生成有效 PNG 字节并命中 LRU 缓存',
         (WidgetTester tester) async {

@@ -118,7 +118,8 @@ class _TileMapWidget extends StatefulWidget {
   State<_TileMapWidget> createState() => _TileMapWidgetState();
 }
 
-class _TileMapWidgetState extends State<_TileMapWidget> {
+class _TileMapWidgetState extends State<_TileMapWidget>
+    with SingleTickerProviderStateMixin {
   /// 深色底图冷石板色相保持矩阵：保留水系蓝与绿地绿，降低高亮刺眼感。
   static const ColorFilter _darkBaseTileFilter = ColorFilter.matrix(<double>[
     0.24, -0.92, -0.10, 0, 224.0,
@@ -145,16 +146,26 @@ class _TileMapWidgetState extends State<_TileMapWidget> {
   String? _annotationLayerProviderSignature;
   CameraPosition? _queuedMoveEndPosition;
   bool _moveEndFlushScheduled = false;
+  late final AnimationController _cameraAnimController;
+  _TileCameraTween? _activeCameraTween;
 
   @override
   void initState() {
     super.initState();
+    _cameraAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 260),
+    )
+      ..addListener(_onCameraAnimationTick)
+      ..addStatusListener(_onCameraAnimationStatus);
     _mapController = fmap.MapController();
     _backend = _TileMapControllerBackend(
       mapController: _mapController,
       coordSystemGetter: () => widget.tileSourceConfig.coordSystem,
       supportsSatelliteGetter: () => widget.tileSourceConfig.supportsSatellite,
       onProgrammaticMoveEnd: _emitProgrammaticCameraMoveEnd,
+      onStartSmoothMove: _startSmoothCameraTransition,
+      onCancelSmoothMove: _cancelActiveCameraAnimation,
     );
     _baseLayerProviderSignature = _computeBaseSignature(
       widget.tileSourceConfig,
@@ -194,10 +205,152 @@ class _TileMapWidgetState extends State<_TileMapWidget> {
 
   @override
   void dispose() {
+    // 必须先停止活跃动画并清空上下文，再销毁 Ticker，杜绝 active Ticker 断言异常与销毁后假停稳回调
+    _cancelActiveCameraAnimation();
+    _cameraAnimController.dispose();
     _eventSub?.cancel();
     widget.controller?.detachBackend(_backend);
     _backend.dispose();
     super.dispose();
+  }
+
+  /// 立即中止当前平滑移图动画，且绝不为被中断的旧动画派发 `onProgrammaticMoveEnd`。
+  void _cancelActiveCameraAnimation() {
+    _activeCameraTween = null;
+    if (_cameraAnimController.isAnimating) {
+      _cameraAnimController.stop();
+    }
+  }
+
+  void _startSmoothCameraTransition({
+    required ll.LatLng targetCenter,
+    required double targetZoom,
+    required double? targetRotation,
+    required bool animated,
+  }) {
+    _cancelActiveCameraAnimation();
+    if (!mounted) return;
+
+    fmap.MapCamera currentCam;
+    try {
+      currentCam = _mapController.camera;
+    } catch (_) {
+      return;
+    }
+
+    final effectiveEndRotation = targetRotation ?? currentCam.rotation;
+    if (!animated) {
+      if (targetRotation != null) {
+        _mapController.moveAndRotate(
+          targetCenter,
+          targetZoom,
+          effectiveEndRotation,
+        );
+      } else {
+        _mapController.move(targetCenter, targetZoom);
+      }
+      _emitProgrammaticCameraMoveEnd();
+      return;
+    }
+
+    final crs = currentCam.crs;
+    final startWorld = crs.latLngToOffset(currentCam.center, 0.0);
+    final endWorld = crs.latLngToOffset(targetCenter, 0.0);
+    final screenScale = math.pow(2.0, currentCam.zoom).toDouble();
+    final approxScreenDist = (endWorld - startWorld).distance * screenScale;
+    final zoomDelta = (targetZoom - currentCam.zoom).abs();
+    final rotDelta = _shortestAngleDelta(
+      currentCam.rotation,
+      effectiveEndRotation,
+    );
+
+    // 原地微小变动直接一步落盘，避免空跑 260ms 动画
+    if (approxScreenDist < 0.5 && zoomDelta < 0.002 && rotDelta.abs() < 0.05) {
+      if (targetRotation != null) {
+        _mapController.moveAndRotate(
+          targetCenter,
+          targetZoom,
+          effectiveEndRotation,
+        );
+      } else {
+        _mapController.move(targetCenter, targetZoom);
+      }
+      _emitProgrammaticCameraMoveEnd();
+      return;
+    }
+
+    _activeCameraTween = _TileCameraTween(
+      crs: crs,
+      startWorldAtZ0: startWorld,
+      endWorldAtZ0: endWorld,
+      endCenter: targetCenter,
+      startZoom: currentCam.zoom,
+      endZoom: targetZoom,
+      startRotation: currentCam.rotation,
+      rotationDelta: rotDelta,
+      endRotation: effectiveEndRotation,
+      applyRotation: targetRotation != null || rotDelta.abs() >= 0.05,
+    );
+    _cameraAnimController.forward(from: 0.0);
+  }
+
+  static double _shortestAngleDelta(double fromDeg, double toDeg) {
+    var delta = (toDeg - fromDeg) % 360.0;
+    if (delta > 180.0) delta -= 360.0;
+    if (delta < -180.0) delta += 360.0;
+    return delta;
+  }
+
+  void _onCameraAnimationTick() {
+    final tween = _activeCameraTween;
+    if (tween == null || !mounted) return;
+
+    final t = Curves.easeOutCubic.transform(_cameraAnimController.value);
+    final z = tween.startZoom + (tween.endZoom - tween.startZoom) * t;
+
+    // 跨缩放平移时按屏幕尺度指数插值空间进度，消除先平移冲过头再缩放的弧线漂移
+    final double spatialT;
+    if ((tween.endZoom - tween.startZoom).abs() <= 0.05) {
+      spatialT = t;
+    } else {
+      final s0 = math.pow(2.0, -tween.startZoom).toDouble();
+      final s1 = math.pow(2.0, -tween.endZoom).toDouble();
+      final sz = math.pow(2.0, -z).toDouble();
+      spatialT = ((s0 - sz) / (s0 - s1)).clamp(0.0, 1.0);
+    }
+
+    final worldPos = Offset(
+      tween.startWorldAtZ0.dx +
+          (tween.endWorldAtZ0.dx - tween.startWorldAtZ0.dx) * spatialT,
+      tween.startWorldAtZ0.dy +
+          (tween.endWorldAtZ0.dy - tween.startWorldAtZ0.dy) * spatialT,
+    );
+    final center = tween.crs.offsetToLatLng(worldPos, 0.0);
+
+    if (tween.applyRotation) {
+      final rot = tween.startRotation + tween.rotationDelta * t;
+      _mapController.moveAndRotate(center, z, rot);
+    } else {
+      _mapController.move(center, z);
+    }
+  }
+
+  void _onCameraAnimationStatus(AnimationStatus status) {
+    if (status != AnimationStatus.completed) return;
+    final tween = _activeCameraTween;
+    if (tween == null || !mounted) return;
+    _activeCameraTween = null;
+
+    if (tween.applyRotation) {
+      _mapController.moveAndRotate(
+        tween.endCenter,
+        tween.endZoom,
+        tween.endRotation,
+      );
+    } else {
+      _mapController.move(tween.endCenter, tween.endZoom);
+    }
+    _emitProgrammaticCameraMoveEnd();
   }
 
   String _computeBaseSignature(TileSourceConfig config, MapStyle style) {
@@ -270,6 +423,10 @@ class _TileMapWidgetState extends State<_TileMapWidget> {
 
   void _handleMapEvent(fmap.MapEvent event) {
     final hasGesture = _isGestureSource(event.source);
+    if (hasGesture) {
+      // 用户真实手势介入时立即停止编程过渡动画，且不派发被中断动画的假停稳回调
+      _cancelActiveCameraAnimation();
+    }
     final pos = CameraPosition(
       target: _fromDisplay(event.camera.center),
       zoom: event.camera.zoom,
@@ -680,11 +837,46 @@ class _DirectionArrowPainter extends CustomPainter {
   }
 }
 
+class _TileCameraTween {
+  final fmap.Crs crs;
+  final Offset startWorldAtZ0;
+  final Offset endWorldAtZ0;
+  final ll.LatLng endCenter;
+  final double startZoom;
+  final double endZoom;
+  final double startRotation;
+  final double rotationDelta;
+  final double endRotation;
+  final bool applyRotation;
+
+  const _TileCameraTween({
+    required this.crs,
+    required this.startWorldAtZ0,
+    required this.endWorldAtZ0,
+    required this.endCenter,
+    required this.startZoom,
+    required this.endZoom,
+    required this.startRotation,
+    required this.rotationDelta,
+    required this.endRotation,
+    required this.applyRotation,
+  });
+}
+
+typedef _SmoothMoveStarter = void Function({
+  required ll.LatLng targetCenter,
+  required double targetZoom,
+  required double? targetRotation,
+  required bool animated,
+});
+
 class _TileMapControllerBackend implements MapControllerBackend {
   final fmap.MapController mapController;
   final TileCoordSystem Function() coordSystemGetter;
   final bool Function() supportsSatelliteGetter;
   final VoidCallback? onProgrammaticMoveEnd;
+  final _SmoothMoveStarter? onStartSmoothMove;
+  final VoidCallback? onCancelSmoothMove;
   bool _disposed = false;
 
   _TileMapControllerBackend({
@@ -692,6 +884,8 @@ class _TileMapControllerBackend implements MapControllerBackend {
     required this.coordSystemGetter,
     required this.supportsSatelliteGetter,
     this.onProgrammaticMoveEnd,
+    this.onStartSmoothMove,
+    this.onCancelSmoothMove,
   });
 
   @override
@@ -744,6 +938,17 @@ class _TileMapControllerBackend implements MapControllerBackend {
       }
     }
 
+    final smoothStarter = onStartSmoothMove;
+    if (smoothStarter != null) {
+      smoothStarter(
+        targetCenter: cameraCenter,
+        targetZoom: targetZoom,
+        targetRotation: resetRotation ? 0.0 : null,
+        animated: animated,
+      );
+      return;
+    }
+
     if (resetRotation) {
       mapController.moveAndRotate(cameraCenter, targetZoom, 0.0);
     } else {
@@ -761,6 +966,7 @@ class _TileMapControllerBackend implements MapControllerBackend {
     bool animated = true,
   }) async {
     if (_disposed || points.isEmpty) return;
+    onCancelSmoothMove?.call();
     try {
       if (resetRotation) {
         mapController.rotate(0.0);
@@ -788,6 +994,22 @@ class _TileMapControllerBackend implements MapControllerBackend {
   @override
   Future<void> resetNorth({bool animated = true}) async {
     if (_disposed) return;
+    final smoothStarter = onStartSmoothMove;
+    if (smoothStarter != null) {
+      try {
+        final cam = mapController.camera;
+        smoothStarter(
+          targetCenter: cam.center,
+          targetZoom: cam.zoom,
+          targetRotation: 0.0,
+          animated: animated,
+        );
+        return;
+      } catch (_) {
+        // 降级直调
+      }
+    }
+    onCancelSmoothMove?.call();
     mapController.rotate(0.0);
     onProgrammaticMoveEnd?.call();
   }
@@ -807,6 +1029,7 @@ class _TileMapControllerBackend implements MapControllerBackend {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    onCancelSmoothMove?.call();
     mapController.dispose();
   }
 }
