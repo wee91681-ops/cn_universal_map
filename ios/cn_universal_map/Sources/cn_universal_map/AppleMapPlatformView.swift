@@ -2,15 +2,27 @@ import Flutter
 import MapKit
 import UIKit
 
-/// 监听首次有效非零 `bounds` 的容器视图（杜绝使用 `UIScreen.main` 兜底）。
+/// 监听首次挂载到窗口且具备有效非零 `bounds` 的容器视图（杜绝使用 `UIScreen.main` 兜底，
+/// 并避免在 `window == nil` 时提前执行 `setVisibleMapRect` 被 MapKit 默认世界视角覆盖）。
 private final class LayoutNotifyingContainerView: UIView {
     var onValidLayout: (() -> Void)?
     private var lastValidSize: CGSize = .zero
+    private var hasNotifiedInWindow = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        notifyIfReady()
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > 1.0, bounds.height > 1.0 else { return }
-        if bounds.size != lastValidSize {
+        notifyIfReady()
+    }
+
+    private func notifyIfReady() {
+        guard window != nil, bounds.width > 1.0, bounds.height > 1.0 else { return }
+        if !hasNotifiedInWindow || bounds.size != lastValidSize {
+            hasNotifiedInWindow = true
             lastValidSize = bounds.size
             onValidLayout?()
         }
@@ -80,9 +92,6 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
 
         container.onValidLayout = { [weak self] in
             self?.handleValidLayout()
-        }
-        if container.bounds.width > 1.0 && container.bounds.height > 1.0 {
-            hasValidLayout = true
         }
 
         channel.setMethodCallHandler { [weak self] call, result in
@@ -202,7 +211,37 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     private func handleValidLayout() {
-        hasValidLayout = true
+        guard !isDisposed,
+              containerView.window != nil,
+              containerView.bounds.width > 1.0,
+              containerView.bounds.height > 1.0 else {
+            return
+        }
+        if mapView.frame != containerView.bounds {
+            mapView.frame = containerView.bounds
+        }
+        mapView.layoutIfNeeded()
+
+        if !hasValidLayout {
+            // 首次挂载至 UIWindow 时，延迟到下一个主线程 RunLoop 再执行挂起相机指令，
+            // 避免 MKMapView 首次 attach 到窗口时用默认世界视角覆盖掉初始缩放与冷启动定位。
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self,
+                      !self.isDisposed,
+                      self.containerView.window != nil,
+                      self.mapView.bounds.width > 1.0,
+                      self.mapView.bounds.height > 1.0 else {
+                    return
+                }
+                self.hasValidLayout = true
+                if let pending = self.pendingCameraAction {
+                    self.pendingCameraAction = nil
+                    pending()
+                }
+            }
+            return
+        }
+
         if let pending = pendingCameraAction {
             pendingCameraAction = nil
             pending()
@@ -210,7 +249,10 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     private func enqueueOrRunCameraAction(_ action: @escaping () -> Void) {
-        if hasValidLayout && mapView.bounds.width > 1.0 && mapView.bounds.height > 1.0 {
+        if hasValidLayout &&
+            containerView.window != nil &&
+            mapView.bounds.width > 1.0 &&
+            mapView.bounds.height > 1.0 {
             action()
         } else {
             pendingCameraAction = action
