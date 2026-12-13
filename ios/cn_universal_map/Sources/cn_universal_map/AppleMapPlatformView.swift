@@ -50,6 +50,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     private var isInvokingProgrammaticAPI = false
     private var programmaticTransitionDepth = 0
     private var lastCameraMoveHasGesture = false
+    private var lastUserTouchTimestamp: CFTimeInterval = 0
 
     /// Trailing 节流（<= 30fps 且保证尾帧不丢）。
     private var lastMoveEmitTimestamp: CFTimeInterval = 0
@@ -507,6 +508,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             }
             currentView = v.superview
         }
+        lastUserTouchTimestamp = CACurrentMediaTime()
         return true
     }
 
@@ -537,7 +539,10 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     // MARK: - MKMapViewDelegate
 
     func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
-        if hasActiveUserMapGesture() || !isInvokingProgrammaticAPI {
+        let recentlyTouched = (CACurrentMediaTime() - lastUserTouchTimestamp) < 0.35
+        let isUserInitiated = hasValidLayout &&
+            (hasActiveUserMapGesture() || (!isInvokingProgrammaticAPI && recentlyTouched))
+        if isUserInitiated {
             programmaticTransitionDepth = 0
             lastCameraMoveHasGesture = true
         } else {

@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'cn_universal_map'
-  s.version          = '0.1.8'
+  s.version          = '0.1.9'
   s.summary          = 'Cross-platform unified China map plugin for Flutter (iOS MapKit + Android tiles).'
   s.description      = <<-DESC
 Unified China map Flutter plugin providing native iOS MapKit vector rendering (120Hz, native dark mode, heading blue dot) with SwiftPM and CocoaPods dual packaging.
