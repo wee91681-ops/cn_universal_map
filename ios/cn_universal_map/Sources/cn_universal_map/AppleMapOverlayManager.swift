@@ -51,10 +51,17 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
     private let showDirectionArrows: Bool
     private let segments: [PrecomputedArrowSegment]
 
-    init(polylineOverlay: CnMapPolylineOverlay) {
-        self.showDirectionArrows = polylineOverlay.showDirectionArrows
+    convenience init(polylineOverlay: CnMapPolylineOverlay) {
+        self.init(overlay: polylineOverlay)
+    }
 
-        if polylineOverlay.showDirectionArrows && polylineOverlay.pointCount >= 2 {
+    override init(overlay: MKOverlay) {
+        let polylineOverlay = overlay as? CnMapPolylineOverlay
+        self.showDirectionArrows = polylineOverlay?.showDirectionArrows ?? false
+
+        if let polylineOverlay = polylineOverlay,
+           polylineOverlay.showDirectionArrows,
+           polylineOverlay.pointCount >= 2 {
             let count = polylineOverlay.pointCount
             let rawPoints = polylineOverlay.points()
             var built: [PrecomputedArrowSegment] = []
@@ -92,13 +99,15 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
             self.segments = []
         }
 
-        super.init(polyline: polylineOverlay)
-        strokeColor = uiColor(fromArgb: polylineOverlay.strokeColorArgb)
-        lineWidth = polylineOverlay.lineWidthPt
-        lineCap = .round
-        lineJoin = .round
-        if let dash = polylineOverlay.dashPattern, dash.count >= 2 {
-            lineDashPattern = dash
+        super.init(overlay: overlay)
+        if let polylineOverlay = polylineOverlay {
+            strokeColor = uiColor(fromArgb: polylineOverlay.strokeColorArgb)
+            lineWidth = polylineOverlay.lineWidthPt
+            lineCap = .round
+            lineJoin = .round
+            if let dash = polylineOverlay.dashPattern, dash.count >= 2 {
+                lineDashPattern = dash
+            }
         }
     }
 
