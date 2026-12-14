@@ -923,12 +923,19 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             syncMapConfiguration(on: mapView)
         }
 
+        let safeTop = max(
+            0.0,
+            mapView.window?.safeAreaInsets.top ?? containerView.safeAreaInsets.top
+        )
         let safeBottom = max(
             0.0,
             mapView.window?.safeAreaInsets.bottom ?? containerView.safeAreaInsets.bottom
         )
         let requestedBottom = max(0.0, CGFloat(currentAttributionBottomInset ?? 0.0))
-        let effectiveBottom = max(requestedBottom, safeBottom)
+        let maxSafeBottom = mapView.bounds.height > 1.0
+            ? max(safeBottom, mapView.bounds.height - safeTop - 96.0)
+            : requestedBottom
+        let effectiveBottom = min(max(requestedBottom, safeBottom), maxSafeBottom)
         let targetMargins = UIEdgeInsets(top: 0, left: 0, bottom: effectiveBottom, right: 0)
         if mapView.layoutMargins != targetMargins {
             if preserveCameraOnMarginChange,

@@ -29,7 +29,8 @@ export 'src/navigation/external_map_launcher.dart'
     show ExternalMapLauncher, ExternalMapProvider, ExternalNavTravelMode;
 export 'src/navigation/nav_tts_service.dart'
     show NavTtsService, NavTtsSpeakResult;
-export 'src/types/map_capabilities.dart' show MapCapabilities;
+export 'src/types/map_capabilities.dart'
+    show MapBottomSafeMetrics, MapCapabilities;
 export 'src/types/navigation_render_types.dart'
     show
         NavMapRenderer,

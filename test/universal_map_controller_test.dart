@@ -147,5 +147,34 @@ void main() {
       expect(lateBackend.disposed, isTrue);
       expect(await controller.pointToLatLng(Offset.zero), isNull);
     });
+
+    test('computeBottomSafeMetrics 按引擎版权带统一计算安全区并防越界', () {
+      final iosMetrics = MapCapabilities.appleMapKit.computeBottomSafeMetrics(
+        bottomPanelHeight: 150.0,
+        stageHeight: 844.0,
+      );
+      expect(iosMetrics.attributionBandHeight, 34.0);
+      expect(iosMetrics.attributionBottomInset, 154.0);
+      expect(iosMetrics.floatingControlsBottom, 198.0);
+      expect(iosMetrics.cameraBottomObstruction, 188.0);
+
+      // 抽屉极高时动态封顶，绝不撑爆 MapKit layoutMargins
+      final clampedIos = MapCapabilities.appleMapKit.computeBottomSafeMetrics(
+        bottomPanelHeight: 800.0,
+        stageHeight: 844.0,
+        topSafeClearance: 100.0,
+      );
+      expect(clampedIos.attributionBottomInset, 710.0);
+
+      // 瓦片引擎无原生版权带，不额外浪费底边距
+      final tileMetrics = MapCapabilities.tileEngine().computeBottomSafeMetrics(
+        bottomPanelHeight: 150.0,
+        stageHeight: 844.0,
+      );
+      expect(tileMetrics.attributionBandHeight, 0.0);
+      expect(tileMetrics.attributionBottomInset, 150.0);
+      expect(tileMetrics.floatingControlsBottom, 160.0);
+      expect(tileMetrics.cameraBottomObstruction, 150.0);
+    });
   });
 }

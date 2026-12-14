@@ -44,6 +44,22 @@ class UniversalMapController implements NavMapRenderer {
   MapCapabilities get capabilities =>
       _backend?.capabilities ?? MapCapabilities.tileEngine();
 
+  /// 根据底部业务面板高度统一计算版权水印避让与悬浮控件安全底边距。
+  MapBottomSafeMetrics computeBottomSafeMetrics({
+    required double bottomPanelHeight,
+    double? stageHeight,
+    double topSafeClearance = 96.0,
+    double attributionGap = 4.0,
+    double controlsGap = 10.0,
+  }) =>
+      capabilities.computeBottomSafeMetrics(
+        bottomPanelHeight: bottomPanelHeight,
+        stageHeight: stageHeight,
+        topSafeClearance: topSafeClearance,
+        attributionGap: attributionGap,
+        controlsGap: controlsGap,
+      );
+
   @override
   Stream<int> get onUserCameraTakeover => _takeoverController.stream;
 
