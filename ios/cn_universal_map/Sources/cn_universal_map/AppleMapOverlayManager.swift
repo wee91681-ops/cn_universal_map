@@ -30,6 +30,8 @@ final class CnMapPolylineOverlay: MKPolyline {
     var overlayId: String = ""
     var strokeColorArgb: UInt32 = 0xFF1677FF
     var lineWidthPt: CGFloat = 5.0
+    var borderColorArgb: UInt32?
+    var borderWidthPt: CGFloat = 0.0
     var showDirectionArrows: Bool = false
     var dashPattern: [NSNumber]?
 }
@@ -82,6 +84,8 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
 
     private let strokeColorArgb: UInt32
     private let lineWidthScreenPt: CGFloat
+    private let borderColorArgb: UInt32?
+    private let borderWidthScreenPt: CGFloat
     private let dashLengthsScreenPt: [CGFloat]?
     private let showDirectionArrows: Bool
     private let segments: [PrecomputedArrowSegment]
@@ -105,6 +109,8 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         let polylineOverlay = overlay as? CnMapPolylineOverlay
         self.strokeColorArgb = polylineOverlay?.strokeColorArgb ?? 0xFF1677FF
         self.lineWidthScreenPt = polylineOverlay?.lineWidthPt ?? 5.0
+        self.borderColorArgb = polylineOverlay?.borderColorArgb
+        self.borderWidthScreenPt = max(0.0, polylineOverlay?.borderWidthPt ?? 0.0)
         self.showDirectionArrows = polylineOverlay?.showDirectionArrows ?? false
         if let dash = polylineOverlay?.dashPattern, dash.count >= 2 {
             self.dashLengthsScreenPt = dash.map { CGFloat(truncating: $0) }
@@ -200,6 +206,7 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         let expandedRect = mapRect.insetBy(dx: -padMapPoints, dy: -padMapPoints)
 
         let scaledLineWidth = lineWidthScreenPt / zoomScale
+        let scaledBorderWidth = (lineWidthScreenPt + borderWidthScreenPt * 2.0) / zoomScale
         let scaledDash = dashLengthsScreenPt?.map { max(1.0, $0) / zoomScale }
 
         guard let prog = progress else {
@@ -209,6 +216,15 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
                 appendContiguousSegment(from: seg.start, to: seg.end, to: fullPath, lastEnd: &lastEnd)
             }
             if !fullPath.isEmpty {
+                if let borderArgb = borderColorArgb, borderWidthScreenPt > 0.01 {
+                    strokeCgPath(
+                        fullPath,
+                        argb: borderArgb,
+                        lineWidth: scaledBorderWidth,
+                        dashLengths: scaledDash,
+                        in: context
+                    )
+                }
                 strokeCgPath(
                     fullPath,
                     argb: strokeColorArgb,
@@ -231,6 +247,7 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         }
 
         let splitRawIdx = max(0, prog.passedSegmentIndex)
+        let passedVisible = ((prog.passedColorArgb >> 24) & 0xFF) > 0
         let passedPath = CGMutablePath()
         let remPath = CGMutablePath()
         var lastPassedEnd: MKMapPoint?
@@ -239,7 +256,7 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
 
         for seg in segments {
             if seg.rawSegmentIndex < splitRawIdx {
-                if seg.boundingRect.intersects(expandedRect) {
+                if passedVisible && seg.boundingRect.intersects(expandedRect) {
                     appendContiguousSegment(from: seg.start, to: seg.end, to: passedPath, lastEnd: &lastPassedEnd)
                 }
             } else if seg.rawSegmentIndex == splitRawIdx {
@@ -253,7 +270,7 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
                 splitCumulativeDist = seg.cumulativeStart + seg.length * tSplit
 
                 if seg.boundingRect.intersects(expandedRect) {
-                    if tSplit > 1e-5 {
+                    if passedVisible && tSplit > 1e-5 {
                         appendContiguousSegment(from: seg.start, to: splitMp, to: passedPath, lastEnd: &lastPassedEnd)
                     }
                     if tSplit < 1.0 - 1e-5 {
@@ -267,7 +284,7 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
             }
         }
 
-        if !passedPath.isEmpty {
+        if passedVisible && !passedPath.isEmpty {
             strokeCgPath(
                 passedPath,
                 argb: prog.passedColorArgb,
@@ -277,6 +294,15 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
             )
         }
         if !remPath.isEmpty {
+            if let borderArgb = borderColorArgb, borderWidthScreenPt > 0.01 {
+                strokeCgPath(
+                    remPath,
+                    argb: borderArgb,
+                    lineWidth: scaledBorderWidth,
+                    dashLengths: scaledDash,
+                    in: context
+                )
+            }
             strokeCgPath(
                 remPath,
                 argb: strokeColorArgb,
@@ -352,8 +378,10 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         let stepMapPoints = Self.arrowStepScreenPt * invScale
         guard stepMapPoints > 1e-3 else { return }
 
-        let halfSize = CGFloat(Self.arrowHalfSizeScreenPt * invScale)
-        let strokeW = CGFloat(1.8 * invScale)
+        let adaptiveHalfPt = min(max(Double(lineWidthScreenPt) * 0.34, 2.2), Self.arrowHalfSizeScreenPt)
+        let adaptiveStrokePt = min(max(Double(lineWidthScreenPt) * 0.18, 1.3), 2.1)
+        let halfSize = CGFloat(adaptiveHalfPt * invScale)
+        let strokeW = CGFloat(adaptiveStrokePt * invScale)
 
         context.saveGState()
         context.setStrokeColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.92)
@@ -609,6 +637,10 @@ final class AppleMapOverlayManager {
         overlay.overlayId = id
         overlay.strokeColorArgb = (dict["color"] as? NSNumber)?.uint32Value ?? 0xFF1677FF
         overlay.lineWidthPt = CGFloat((dict["width"] as? NSNumber)?.doubleValue ?? 5.0)
+        if let borderColorNum = dict["borderColor"] as? NSNumber {
+            overlay.borderColorArgb = borderColorNum.uint32Value
+        }
+        overlay.borderWidthPt = CGFloat((dict["borderWidth"] as? NSNumber)?.doubleValue ?? 0.0)
         overlay.showDirectionArrows = (dict["showDirectionArrows"] as? Bool) ?? false
         if let dash = dict["dashPattern"] as? [NSNumber] {
             overlay.dashPattern = dash

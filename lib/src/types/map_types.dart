@@ -232,7 +232,13 @@ class MapPolyline {
   final Color color;
   final double width;
 
-  /// 是否绘制导航风格方向箭头（双端均按固定屏幕像素步长 48dp/pt 绘制）。
+  /// 可选外描边颜色（用于双层套边 Casing，提升浅/深底图下的路线辨识度）。
+  final Color? borderColor;
+
+  /// 可选外描边单侧宽度（逻辑 dp/pt，> 0 且 [borderColor] 非空时生效）。
+  final double borderWidth;
+
+  /// 是否绘制导航风格方向箭头（双端均按固定屏幕像素步长 48dp/pt 绘制，尺寸随线宽自适应）。
   final bool showDirectionArrows;
 
   /// 可选虚线样式（例如 `[8, 6]` 表示 8pt 实线 + 6pt 间隔）。
@@ -243,6 +249,8 @@ class MapPolyline {
     required this.points,
     this.color = const Color(0xFF1677FF),
     this.width = 5.0,
+    this.borderColor,
+    this.borderWidth = 0.0,
     this.showDirectionArrows = false,
     this.dashPattern,
   });

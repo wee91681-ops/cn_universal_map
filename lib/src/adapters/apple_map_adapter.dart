@@ -565,6 +565,9 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
       'points': gcjPoints,
       'color': polyline.color.toARGB32(),
       'width': polyline.width,
+      if (polyline.borderColor != null)
+        'borderColor': polyline.borderColor!.toARGB32(),
+      if (polyline.borderWidth > 0) 'borderWidth': polyline.borderWidth,
       'showDirectionArrows': polyline.showDirectionArrows,
       if (polyline.dashPattern != null) 'dashPattern': polyline.dashPattern,
     };
@@ -1043,6 +1046,8 @@ class _PolylineRenderSnapshot {
   final List<LatLng> points;
   final int colorValue;
   final double width;
+  final int? borderColorValue;
+  final double borderWidth;
   final bool showDirectionArrows;
   final List<double>? dashPattern;
 
@@ -1051,6 +1056,8 @@ class _PolylineRenderSnapshot {
     required this.points,
     required this.colorValue,
     required this.width,
+    required this.borderColorValue,
+    required this.borderWidth,
     required this.showDirectionArrows,
     required this.dashPattern,
   });
@@ -1061,6 +1068,8 @@ class _PolylineRenderSnapshot {
       points: p.points,
       colorValue: p.color.toARGB32(),
       width: p.width,
+      borderColorValue: p.borderColor?.toARGB32(),
+      borderWidth: p.borderWidth,
       showDirectionArrows: p.showDirectionArrows,
       dashPattern: p.dashPattern,
     );
@@ -1071,6 +1080,8 @@ class _PolylineRenderSnapshot {
     if (id != other.id ||
         colorValue != other.colorValue ||
         width != other.width ||
+        borderColorValue != other.borderColorValue ||
+        borderWidth != other.borderWidth ||
         showDirectionArrows != other.showDirectionArrows ||
         !listEquals(dashPattern, other.dashPattern)) {
       return false;

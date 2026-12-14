@@ -918,21 +918,38 @@ class _TileMapWidgetState extends State<_TileMapWidget>
                 children: [
                   if (regularPolylines.isNotEmpty)
                     fmap.PolylineLayer(
-                      polylines: regularPolylines
-                          .map(
-                            (item) => fmap.Polyline(
+                      polylines: [
+                        for (final item in regularPolylines) ...[
+                          if (item.source.borderColor != null &&
+                              item.source.borderWidth > 0)
+                            fmap.Polyline(
                               points: item.displayPoints,
-                              color: item.source.color,
-                              strokeWidth: item.source.width,
-                              pattern: item.source.dashPattern != null &&
+                              color: item.source.borderColor!,
+                              strokeWidth:
+                                  item.source.width +
+                                  item.source.borderWidth * 2.0,
+                              pattern:
+                                  item.source.dashPattern != null &&
                                       item.source.dashPattern!.length >= 2
                                   ? fmap.StrokePattern.dashed(
                                       segments: item.source.dashPattern!,
                                     )
                                   : const fmap.StrokePattern.solid(),
                             ),
-                          )
-                          .toList(growable: false),
+                          fmap.Polyline(
+                            points: item.displayPoints,
+                            color: item.source.color,
+                            strokeWidth: item.source.width,
+                            pattern:
+                                item.source.dashPattern != null &&
+                                    item.source.dashPattern!.length >= 2
+                                ? fmap.StrokePattern.dashed(
+                                    segments: item.source.dashPattern!,
+                                  )
+                                : const fmap.StrokePattern.solid(),
+                          ),
+                        ],
+                      ],
                     ),
                   if (regularPolylines.any((e) => e.source.showDirectionArrows))
                     _DirectionArrowLayer(
@@ -1106,6 +1123,10 @@ class _DirectionArrowPainter extends CustomPainter {
       final pts = polyline.displayPoints;
       if (pts.length < 2) continue;
 
+      final lineW = polyline.source.width;
+      final arrowHalf = (lineW * 0.34).clamp(2.2, _arrowHalfSize);
+      paint.strokeWidth = (lineW * 0.18).clamp(1.3, 2.1);
+
       var carryDistance = _stepPx * 0.5;
       Offset prev = camera.latLngToScreenOffset(pts.first);
 
@@ -1124,7 +1145,7 @@ class _DirectionArrowPainter extends CustomPainter {
               final t = dist / segLen;
               final pos = Offset(prev.dx + dx * t, prev.dy + dy * t);
               if (clipRect.contains(pos)) {
-                _drawChevron(canvas, pos, angle, paint);
+                _drawChevron(canvas, pos, angle, paint, arrowHalf);
               }
               dist += _stepPx;
             }
@@ -1139,14 +1160,20 @@ class _DirectionArrowPainter extends CustomPainter {
     }
   }
 
-  void _drawChevron(Canvas canvas, Offset center, double angle, Paint paint) {
+  void _drawChevron(
+    Canvas canvas,
+    Offset center,
+    double angle,
+    Paint paint,
+    double halfSize,
+  ) {
     canvas.save();
     canvas.translate(center.dx, center.dy);
     canvas.rotate(angle);
     final path = Path()
-      ..moveTo(-_arrowHalfSize * 0.7, -_arrowHalfSize)
-      ..lineTo(_arrowHalfSize * 0.7, 0)
-      ..lineTo(-_arrowHalfSize * 0.7, _arrowHalfSize);
+      ..moveTo(-halfSize * 0.7, -halfSize)
+      ..lineTo(halfSize * 0.7, 0)
+      ..lineTo(-halfSize * 0.7, halfSize);
     canvas.drawPath(path, paint);
     canvas.restore();
   }
@@ -1283,8 +1310,22 @@ class _NavigationPolylinePainter extends CustomPainter {
     final progress = progressListenable.value;
     final source = polyline.source;
     final strokeWidth = source.width;
+    final arrowHalf = (strokeWidth * 0.34).clamp(2.2, _arrowHalfSize);
+    final arrowStroke = (strokeWidth * 0.18).clamp(1.3, 2.1);
+    final hasBorder = source.borderColor != null && source.borderWidth > 0;
+    final borderPaint = hasBorder
+        ? (Paint()
+            ..color = source.borderColor!
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = strokeWidth + source.borderWidth * 2.0
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..isAntiAlias = true)
+        : null;
     final visibleRect = Offset.zero & size;
-    final clipRect = visibleRect.inflate(math.max(24.0, strokeWidth * 2.0));
+    final clipRect = visibleRect.inflate(
+      math.max(24.0, (strokeWidth + source.borderWidth * 2.0) * 2.0),
+    );
 
     final remainingPaint = Paint()
       ..color = source.color
@@ -1310,12 +1351,16 @@ class _NavigationPolylinePainter extends CustomPainter {
           clipRect: clipRect,
           inSubpath: inSubpath,
           carryDistanceRef: (carryDistance, (v) => carryDistance = v),
+          arrowHalfSize: arrowHalf,
         );
         prev = curr;
       }
+      if (borderPaint != null) {
+        _drawStyledPath(canvas, fullPath, borderPaint, source.dashPattern);
+      }
       _drawStyledPath(canvas, fullPath, remainingPaint, source.dashPattern);
       if (source.showDirectionArrows) {
-        _drawArrowPath(canvas, arrowPath);
+        _drawArrowPath(canvas, arrowPath, strokeWidth: arrowStroke);
       }
       return;
     }
@@ -1323,34 +1368,36 @@ class _NavigationPolylinePainter extends CustomPainter {
     final splitIdx = progress.passedSegmentIndex.clamp(0, pts.length - 2);
     final splitScreen = camera.latLngToScreenOffset(progress.displaySplitPoint);
 
-    // 1. 已走过段：0 .. splitIdx -> splitScreen（不绘制方向箭头）
-    final passedPath = Path();
-    var inPassedSubpath = false;
-    var p0 = camera.latLngToScreenOffset(pts.first);
-    for (var i = 0; i <= splitIdx; i++) {
-      final p1 = i == splitIdx
-          ? splitScreen
-          : camera.latLngToScreenOffset(pts[i + 1]);
-      if (Rect.fromPoints(p0, p1).overlaps(clipRect)) {
-        if (!inPassedSubpath) {
-          passedPath.moveTo(p0.dx, p0.dy);
-          inPassedSubpath = true;
+    // 1. 已走过段：0 .. splitIdx -> splitScreen（透明色直接跳过实现擦除）
+    if (progress.passedColor.a > 0) {
+      final passedPath = Path();
+      var inPassedSubpath = false;
+      var p0 = camera.latLngToScreenOffset(pts.first);
+      for (var i = 0; i <= splitIdx; i++) {
+        final p1 = i == splitIdx
+            ? splitScreen
+            : camera.latLngToScreenOffset(pts[i + 1]);
+        if (Rect.fromPoints(p0, p1).overlaps(clipRect)) {
+          if (!inPassedSubpath) {
+            passedPath.moveTo(p0.dx, p0.dy);
+            inPassedSubpath = true;
+          }
+          passedPath.lineTo(p1.dx, p1.dy);
+        } else {
+          inPassedSubpath = false;
         }
-        passedPath.lineTo(p1.dx, p1.dy);
-      } else {
-        inPassedSubpath = false;
+        p0 = p1;
       }
-      p0 = p1;
-    }
 
-    final passedPaint = Paint()
-      ..color = progress.passedColor
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..isAntiAlias = true;
-    _drawStyledPath(canvas, passedPath, passedPaint, source.dashPattern);
+      final passedPaint = Paint()
+        ..color = progress.passedColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..isAntiAlias = true;
+      _drawStyledPath(canvas, passedPath, passedPaint, source.dashPattern);
+    }
 
     // 2. 未走剩余段：splitScreen -> pts[splitIdx + 1 .. N - 1]（仅在此段绘制 48dp 方向箭头）
     final remPath = Path();
@@ -1368,13 +1415,17 @@ class _NavigationPolylinePainter extends CustomPainter {
         clipRect: clipRect,
         inSubpath: inRemSubpath,
         carryDistanceRef: (carryDistance, (v) => carryDistance = v),
+        arrowHalfSize: arrowHalf,
       );
       prev = curr;
     }
 
+    if (borderPaint != null) {
+      _drawStyledPath(canvas, remPath, borderPaint, source.dashPattern);
+    }
     _drawStyledPath(canvas, remPath, remainingPaint, source.dashPattern);
     if (source.showDirectionArrows) {
-      _drawArrowPath(canvas, arrowPath);
+      _drawArrowPath(canvas, arrowPath, strokeWidth: arrowStroke);
     }
   }
 
@@ -1386,6 +1437,7 @@ class _NavigationPolylinePainter extends CustomPainter {
     required Rect clipRect,
     required bool inSubpath,
     required (double, void Function(double)) carryDistanceRef,
+    required double arrowHalfSize,
   }) {
     final visible = Rect.fromPoints(prev, curr).overlaps(clipRect);
     var nextInSubpath = inSubpath;
@@ -1413,7 +1465,7 @@ class _NavigationPolylinePainter extends CustomPainter {
             final t = dist / segLen;
             final pos = Offset(prev.dx + dx * t, prev.dy + dy * t);
             if (clipRect.contains(pos)) {
-              _appendChevron(arrowPath, pos, ux, uy);
+              _appendChevron(arrowPath, pos, ux, uy, arrowHalfSize);
             }
             dist += _stepPx;
           }
@@ -1428,10 +1480,16 @@ class _NavigationPolylinePainter extends CustomPainter {
     return nextInSubpath;
   }
 
-  static void _appendChevron(Path arrowPath, Offset pos, double ux, double uy) {
-    const lxBack = -_arrowHalfSize * 0.7;
-    const lxTip = _arrowHalfSize * 0.7;
-    const lyWing = _arrowHalfSize;
+  static void _appendChevron(
+    Path arrowPath,
+    Offset pos,
+    double ux,
+    double uy,
+    double halfSize,
+  ) {
+    final lxBack = -halfSize * 0.7;
+    final lxTip = halfSize * 0.7;
+    final lyWing = halfSize;
     arrowPath
       ..moveTo(
         pos.dx + lxBack * ux + lyWing * uy,
@@ -1476,11 +1534,15 @@ class _NavigationPolylinePainter extends CustomPainter {
     canvas.drawPath(dashed, paint);
   }
 
-  static void _drawArrowPath(Canvas canvas, Path arrowPath) {
+  static void _drawArrowPath(
+    Canvas canvas,
+    Path arrowPath, {
+    double strokeWidth = 1.8,
+  }) {
     final arrowPaint = Paint()
       ..color = const Color(0xEBFFFFFF)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.8
+      ..strokeWidth = strokeWidth
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
