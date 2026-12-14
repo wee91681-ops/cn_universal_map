@@ -207,16 +207,20 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
 
         let roadWidth = MKRoadWidthAtZoomScale(zoomScale)
         let rawLineWidth = lineWidthScreenPt / zoomScale
-        // 中高缩放层级（导航/街道级）按系统路宽平滑钳制，抑制 MapKit 离散 2^k 瓦片切换导致的线宽突变
+        // 中高缩放层级（导航/街道级）在 [0.03125, 0.0625] 区间平滑过渡至系统路宽钳制，消除跨级跳变
         let scaledLineWidth: CGFloat
-        if zoomScale >= 0.0625 && roadWidth > 0.1 {
+        if zoomScale > 0.03125 && roadWidth > 0.1 {
             let minW = roadWidth * 0.65
             let maxW = roadWidth * 1.15
-            scaledLineWidth = min(max(rawLineWidth, minW), maxW)
+            let clampedW = min(max(rawLineWidth, minW), maxW)
+            let tRaw = min(max((zoomScale - 0.03125) / 0.03125, 0.0), 1.0)
+            let blend = tRaw * tRaw * (3.0 - 2.0 * tRaw)
+            scaledLineWidth = rawLineWidth + (clampedW - rawLineWidth) * blend
         } else {
             scaledLineWidth = rawLineWidth
         }
         let widthRatio = rawLineWidth > 1e-6 ? (scaledLineWidth / rawLineWidth) : 1.0
+        let effectiveLineWidthScreenPt = scaledLineWidth * zoomScale
         let scaledBorderWidth = scaledLineWidth + (borderWidthScreenPt * 2.0 / zoomScale) * widthRatio
         let scaledDash = dashLengthsScreenPt?.map { max(1.0, $0) / zoomScale }
 
@@ -249,6 +253,7 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
                     in: context,
                     expandedRect: expandedRect,
                     invScale: invScale,
+                    effectiveLineWidthScreenPt: effectiveLineWidthScreenPt,
                     minRawSegmentIndex: 0,
                     splitSegmentRawIndex: nil,
                     splitCumulativeDistance: 0.0
@@ -327,6 +332,7 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
                 in: context,
                 expandedRect: expandedRect,
                 invScale: invScale,
+                effectiveLineWidthScreenPt: effectiveLineWidthScreenPt,
                 minRawSegmentIndex: splitRawIdx,
                 splitSegmentRawIndex: splitRawIdx,
                 splitCumulativeDistance: splitCumulativeDist
@@ -382,6 +388,7 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         in context: CGContext,
         expandedRect: MKMapRect,
         invScale: Double,
+        effectiveLineWidthScreenPt: CGFloat,
         minRawSegmentIndex: Int,
         splitSegmentRawIndex: Int?,
         splitCumulativeDistance: Double
@@ -389,8 +396,8 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         let stepMapPoints = Self.arrowStepScreenPt * invScale
         guard stepMapPoints > 1e-3 else { return }
 
-        let adaptiveHalfPt = min(max(Double(lineWidthScreenPt) * 0.34, 2.2), Self.arrowHalfSizeScreenPt)
-        let adaptiveStrokePt = min(max(Double(lineWidthScreenPt) * 0.18, 1.3), 2.1)
+        let adaptiveHalfPt = min(max(Double(effectiveLineWidthScreenPt) * 0.34, 2.0), Self.arrowHalfSizeScreenPt)
+        let adaptiveStrokePt = min(max(Double(effectiveLineWidthScreenPt) * 0.18, 1.2), 2.1)
         let halfSize = CGFloat(adaptiveHalfPt * invScale)
         let strokeW = CGFloat(adaptiveStrokePt * invScale)
 

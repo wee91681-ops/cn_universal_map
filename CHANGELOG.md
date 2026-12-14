@@ -2,6 +2,12 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.6] - 2026-12-15
+
+### Improved
+- **iOS 导航折线跨级平滑过渡与方向箭头同步缩放**：`DirectionArrowPolylineRenderer` 在 `zoomScale ∈ [0.03125, 0.0625]` 区间采用 `smoothstep` 平滑过渡至路宽钳制，消除跨级跳变；同时按钳制后的等效屏幕线宽同步缩放白色方向箭头。
+- **iOS 聚合徽章热区与阴影性能打磨**：`CnMapClusterAnnotationView` 外层保底 `44×44pt` 舒适点击热区（视觉圆球居中保持 `32/36/40pt`），并显式设置圆形 `shadowPath` 避免离屏阴影开销。
+
 ## [0.6.5] - 2026-12-15
 
 ### Improved

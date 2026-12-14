@@ -154,11 +154,15 @@ private final class CnMapClusterAnnotationView: MKAnnotationView {
     func configure(count: Int) {
         let text = count > 99 ? "99+" : "\(count)"
         countLabel.text = text
-        let diameter: CGFloat = count >= 100 ? 38.0 : (count >= 10 ? 34.0 : 30.0)
-        frame = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-        badgeView.frame = bounds
-        badgeView.layer.cornerRadius = diameter * 0.5
-        countLabel.frame = bounds
+        let visualDiameter: CGFloat = count >= 100 ? 40.0 : (count >= 10 ? 36.0 : 32.0)
+        // 外层保底 44×44pt 点击热区（Apple HIG），视觉圆球居中绘制
+        let hitSize: CGFloat = max(44.0, visualDiameter)
+        frame = CGRect(x: 0, y: 0, width: hitSize, height: hitSize)
+        let inset = (hitSize - visualDiameter) * 0.5
+        badgeView.frame = CGRect(x: inset, y: inset, width: visualDiameter, height: visualDiameter)
+        badgeView.layer.cornerRadius = visualDiameter * 0.5
+        badgeView.layer.shadowPath = UIBezierPath(ovalIn: badgeView.bounds).cgPath
+        countLabel.frame = badgeView.bounds
         centerOffset = .zero
     }
 }
