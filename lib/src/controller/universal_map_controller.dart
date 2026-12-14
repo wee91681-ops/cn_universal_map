@@ -1,8 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
+import '../adapters/map_sdk_adapter.dart';
+import '../cn_universal_map_facade.dart';
+import '../config/map_plugin_config.dart';
 import '../types/map_capabilities.dart';
 import '../types/map_types.dart';
 import '../types/navigation_render_types.dart';
@@ -37,12 +41,32 @@ class UniversalMapController implements NavMapRenderer {
   final StreamController<int> _takeoverController =
       StreamController<int>.broadcast();
 
+  late final ValueNotifier<MapCapabilities> _capabilitiesNotifier =
+      ValueNotifier<MapCapabilities>(_resolveUnattachedCapabilities());
+
+  static MapCapabilities _resolveUnattachedCapabilities() {
+    final config = CnUniversalMap.config;
+    if (!kIsWeb &&
+        !MapSDKFactory.isRunningInTestEnvironment() &&
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        config.enginePreference != MapEnginePreference.tileOnly) {
+      return MapCapabilities.appleMapKit;
+    }
+    return MapCapabilities.tileEngine(
+      supportsSatellite: config.defaultTileSource?.supportsSatellite ?? false,
+    );
+  }
+
   /// 控制器是否已绑定到底层活跃引擎。
   bool get isAttached => _backend != null && !_isDisposed;
 
-  /// 当前运行引擎能力快照（未绑定前默认返回保守瓦片能力）。
+  /// 当前运行引擎能力快照（未绑定前按平台与全局偏好预判，绑定后与底层引擎严格同步）。
   MapCapabilities get capabilities =>
-      _backend?.capabilities ?? MapCapabilities.tileEngine();
+      _backend?.capabilities ?? _capabilitiesNotifier.value;
+
+  /// 引擎能力响应式通知源（供宿主在 `attachBackend` / `detachBackend` 时自动刷新 UI 与安全区）。
+  ValueListenable<MapCapabilities> get capabilitiesListenable =>
+      _capabilitiesNotifier;
 
   /// 根据底部业务面板高度统一计算版权水印避让与悬浮控件安全底边距。
   MapBottomSafeMetrics computeBottomSafeMetrics({
@@ -86,6 +110,7 @@ class UniversalMapController implements NavMapRenderer {
       prevBackend.bindUserCameraTakeoverCallback(null);
     }
     _backend = backend;
+    _capabilitiesNotifier.value = backend.capabilities;
     if (backend is NavigationControllerBackend) {
       backend.bindUserCameraTakeoverCallback(_emitTakeover);
     }
@@ -126,6 +151,9 @@ class UniversalMapController implements NavMapRenderer {
         backend.bindUserCameraTakeoverCallback(null);
       }
       _backend = null;
+      if (!_isDisposed) {
+        _capabilitiesNotifier.value = _resolveUnattachedCapabilities();
+      }
     }
   }
 
@@ -386,6 +414,7 @@ class UniversalMapController implements NavMapRenderer {
     }
     backend?.dispose();
     _backend = null;
+    _capabilitiesNotifier.dispose();
     unawaited(_takeoverController.close());
   }
 }

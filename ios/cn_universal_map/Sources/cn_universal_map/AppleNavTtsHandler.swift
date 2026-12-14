@@ -17,7 +17,7 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
     private lazy var preferredChineseVoice: AVSpeechSynthesisVoice? = Self.selectBestChineseVoice()
     private var interruptionObserver: NSObjectProtocol?
     private var didActivatePlaybackSession = false
-    private var isInterruptingForReplacement = false
+    private var activeUtterance: AVSpeechUtterance?
 
     override init() {
         super.init()
@@ -35,6 +35,7 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        activeUtterance = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -60,7 +61,7 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
             result(handleSpeak(args))
 
         case "tts#stop":
-            isInterruptingForReplacement = false
+            activeUtterance = nil
             if synthesizer.isSpeaking || synthesizer.isPaused {
                 synthesizer.stopSpeaking(at: .immediate)
             }
@@ -110,16 +111,16 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
             }
         }
 
-        if interrupt, synthesizer.isSpeaking || synthesizer.isPaused {
-            isInterruptingForReplacement = true
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = voice
         utterance.rate = min(max(rateRatio, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         utterance.volume = min(max(volume, 0.0), 1.0)
-        isInterruptingForReplacement = false
+
+        // 先登记当前活跃 utterance，避免异步 didCancel 回调误释放新播报的音频会话
+        activeUtterance = utterance
+        if interrupt, synthesizer.isSpeaking || synthesizer.isPaused {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
         synthesizer.speak(utterance)
         return "spoken"
     }
@@ -127,13 +128,19 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
     // MARK: - AVSpeechSynthesizerDelegate（出口 1 & 2）
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        if !synthesizer.isSpeaking {
+        if utterance === activeUtterance {
+            activeUtterance = nil
+            deactivatePlaybackSessionIfOwned()
+        } else if activeUtterance == nil && !synthesizer.isSpeaking {
             deactivatePlaybackSessionIfOwned()
         }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        if !isInterruptingForReplacement && !synthesizer.isSpeaking {
+        if utterance === activeUtterance {
+            activeUtterance = nil
+            deactivatePlaybackSessionIfOwned()
+        } else if activeUtterance == nil && !synthesizer.isSpeaking {
             deactivatePlaybackSessionIfOwned()
         }
     }
@@ -147,7 +154,7 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
             return
         }
         if type == .began {
-            isInterruptingForReplacement = false
+            activeUtterance = nil
             if synthesizer.isSpeaking {
                 synthesizer.stopSpeaking(at: .immediate)
             }

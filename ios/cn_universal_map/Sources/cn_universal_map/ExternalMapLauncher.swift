@@ -124,6 +124,12 @@ final class ExternalMapLauncher: NSObject, FlutterPlugin {
         }
     }
 
+    private static let queryValueAllowed: CharacterSet = {
+        var set = CharacterSet.urlQueryAllowed
+        set.remove(charactersIn: "&=+#?/")
+        return set
+    }()
+
     private func buildFallbackUrl(
         provider: String,
         destLat: Double,
@@ -132,8 +138,8 @@ final class ExternalMapLauncher: NSObject, FlutterPlugin {
         mode: String,
         referer: String
     ) -> URL? {
-        let encName = destName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Destination"
-        let encRef = referer.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "cn_universal_map"
+        let encName = destName.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? "Destination"
+        let encRef = referer.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? "cn_universal_map"
 
         switch provider {
         case "amap":
@@ -142,7 +148,7 @@ final class ExternalMapLauncher: NSObject, FlutterPlugin {
         case "baidu":
             let bdMode = (mode == "cycling") ? "riding" : mode
             let rawDest = "latlng:\(destLat),\(destLng)|name:\(destName)"
-            let encDest = rawDest.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            let encDest = rawDest.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? ""
             return URL(string: "baidumap://map/direction?destination=\(encDest)&coord_type=gcj02&mode=\(bdMode)&src=\(encRef)")
         case "tencent":
             let qqType = (mode == "walking") ? "walk" : (mode == "cycling" ? "bike" : (mode == "transit" ? "bus" : "drive"))

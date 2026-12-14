@@ -10,6 +10,7 @@ import os
 /// 杜绝以 `0×0` 或 `1×1` 退化尺寸提前实例化 `MKMapView`。
 private final class LayoutNotifyingContainerView: UIView {
     var onValidLayout: (() -> Void)?
+    var onSafeAreaChanged: (() -> Void)?
     private var lastNotifiedSize: CGSize = .zero
     private var hasNotifiedInWindow = false
 
@@ -21,6 +22,11 @@ private final class LayoutNotifyingContainerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         notifyIfReady()
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        onSafeAreaChanged?()
     }
 
     private func notifyIfReady() {
@@ -334,6 +340,9 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         container.onValidLayout = { [weak self] in
             self?.handleValidLayout()
         }
+        container.onSafeAreaChanged = { [weak self] in
+            self?.handleSafeAreaInsetsChanged()
+        }
 
         channel.setMethodCallHandler { [weak self] call, result in
             guard let self = self else {
@@ -432,6 +441,15 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         }
     }
 
+    private func handleSafeAreaInsetsChanged() {
+        guard !isDisposed, let ctx = mountedContext else { return }
+        syncStoredOptions(
+            to: ctx.mapView,
+            forceSyncConfiguration: false,
+            preserveCameraOnMarginChange: true
+        )
+    }
+
     private func handleValidLayout() {
         guard !isDisposed,
               containerView.window != nil,
@@ -450,8 +468,17 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             let preResizeZoom = AppleMapCameraHelper.currentZoom(for: ctx.mapView)
             let preResizeHeading = ctx.mapView.camera.heading
 
-            // 无条件先同步视图几何尺寸，避免手势或飞行动画期间旋转/分屏导致视图裁切
+            // 无条件先同步视图几何尺寸，避免手势或飞行动画期间旋转/分屏导致视图裁切，并按新高度重算安全区钳制
+            let is3DCamera: Bool = {
+                if case .navigationFollowing = cameraOwnership { return true }
+                return ctx.mapView.camera.pitch > 0.1
+            }()
             ctx.mapView.frame = newBounds
+            syncStoredOptions(
+                to: ctx.mapView,
+                forceSyncConfiguration: false,
+                preserveCameraOnMarginChange: is3DCamera
+            )
             ctx.mapView.layoutIfNeeded()
             ctx.lastAppliedSize = newBounds.size
             mountedContext = ctx
@@ -786,8 +813,15 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             let update = args["update"] as? [[String: Any]] ?? []
             let removeIds = args["removeIds"] as? [String] ?? []
             let icons = args["icons"] as? [String: FlutterStandardTypedData]
+            let evictIconKeys = args["evictIconKeys"] as? [String] ?? []
             if let ctx = mountedContext {
-                ctx.markerManager.sync(add: add, update: update, removeIds: removeIds, icons: icons)
+                ctx.markerManager.sync(
+                    add: add,
+                    update: update,
+                    removeIds: removeIds,
+                    icons: icons,
+                    evictIconKeys: evictIconKeys
+                )
             } else {
                 if let icons = icons {
                     for (k, v) in icons {
@@ -795,6 +829,9 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     }
                 }
                 pendingSpec?.markers.sync(add: add, update: update, removeIds: removeIds)
+                for key in evictIconKeys {
+                    pendingSpec?.icons.removeValue(forKey: key)
+                }
             }
             result(nil)
 
@@ -923,14 +960,9 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             syncMapConfiguration(on: mapView)
         }
 
-        let safeTop = max(
-            0.0,
-            mapView.window?.safeAreaInsets.top ?? containerView.safeAreaInsets.top
-        )
-        let safeBottom = max(
-            0.0,
-            mapView.window?.safeAreaInsets.bottom ?? containerView.safeAreaInsets.bottom
-        )
+        // 优先使用容器自身 safeAreaInsets（全屏时自动继承窗口安全区，内嵌卡片式地图时不会误叠窗口底边距）
+        let safeTop = max(0.0, containerView.safeAreaInsets.top)
+        let safeBottom = max(0.0, containerView.safeAreaInsets.bottom)
         let requestedBottom = max(0.0, CGFloat(currentAttributionBottomInset ?? 0.0))
         let maxSafeBottom = mapView.bounds.height > 1.0
             ? max(safeBottom, mapView.bounds.height - safeTop - 96.0)

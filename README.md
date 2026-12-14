@@ -1,6 +1,6 @@
 # `cn_universal_map` 使用文档
 
-`cn_universal_map` 是面向国内业务场景的跨端统一地图与 App 内导航 Flutter 插件（当前版本：`v0.6.0`）：
+`cn_universal_map` 是面向国内业务场景的跨端统一地图与 App 内导航 Flutter 插件（当前版本：`v0.6.4`）：
 
 - **iOS 端**：内置原生 Apple `MapKit`（`MKMapView`），中国内地免费使用高德矢量底图，支持 120Hz ProMotion、App 内深浅色热同步、原生朝向蓝点、原生聚合展开与 `onClusterTap`、实时路况，并提供 SwiftPM + CocoaPods 双轨打包；`v0.2.0+` 起支持延迟至真实非零尺寸挂载、RPC Ready 握手、冷启动相机防回弹守卫及 `layoutMargins` 与相机解耦。
 - **Android / 降级 / 测试端**：基于 `flutter_map` v8+ 多源离线瓦片（支持 `maxNativeZoom` 高倍拉伸防破图），支持整层深色滤镜、48dp 屏幕步长导航方向箭头、内置脉冲蓝点、`TileSourceConfig` 响应式热更新与 **260ms 可手势打断平滑相机过渡动画**；Android 原生壳坚持 100% 纯 Java 零 Kotlin 依赖，兼容 AGP 8/9。
@@ -37,7 +37,7 @@ dependencies:
   cn_universal_map:
     git:
       url: https://github.com/wee91681-ops/cn_universal_map.git
-      ref: v0.6.0
+      ref: v0.6.4
 ```
 
 ### iOS 端原生配置（宿主）

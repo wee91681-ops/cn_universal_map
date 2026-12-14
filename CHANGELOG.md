@@ -2,6 +2,39 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.4] - 2026-12-15
+
+### Fixed
+- **iOS 地图布局与安全区修复**：
+  - `AppleMapPlatformView.handleValidLayout` 在容器尺寸变化（旋转、分屏、折叠态切换）后同步重算 `layoutMargins`，并在 3D 导航/倾斜态下保留俯仰角与距离。
+  - `AppleMapPlatformView.syncStoredOptions` 改用容器自身 `containerView.safeAreaInsets` 替代全局 `window?.safeAreaInsets`，并在 `LayoutNotifyingContainerView` 中补齐 `safeAreaInsetsDidChange()` 监听，避免内嵌卡片地图误继承底部安全区或首帧安全区漏刷。
+- **双端图标字节缓存防 OOM 泄漏**：`AppleMapAdapter` 与 iOS `AppleMapMarkerManager` 同步引入上限 256 的 LRU 字节图标缓存淘汰机制（`evictIconKeys`），在标点增删改完成后再执行淘汰且绝不淘汰当前活跃标点正在引用的图标。
+- **Android 瓦片导航箭头与坏缓存自愈**：
+  - `TileMapAdapter._NavigationPolylinePainter` 基于已驶过屏幕累计长度锚定剩余路段箭头相位，彻底消除跟车时箭头随车蠕动的视觉漂移。
+  - `CachedTileProvider` 在解码失败或命中 0 字节坏文件时自动异步清除损坏缓存项，避免 30 天持续加载失败。
+- **iOS 原生 TTS 并发打断与外部地图 URL 编码**：
+  - `AppleNavTtsHandler` 改为基于当前活跃 `AVSpeechUtterance` 实例身份比对，消除快速连播打断时旧播报异步回调误关闭音频会话的竞态。
+  - `ExternalMapLauncher.swift` 对查询参数值使用严格字符集编码（过滤 `& = + # ? /`），避免含特殊字符的 POI 名称破坏外链参数。
+- **导航控制器与能力监听**：
+  - `NavSessionController.dispose()` 在导航激活态下自动触发 `clearNavigationSession(resetPitchToZero: true)` 并兜底异步异常，防止宿主未先调 `stop()` 直接销毁时遗留 3D 俯仰角与车标。
+  - `UniversalMapController` 补齐未挂载态平台感知能力推断并新增 `capabilitiesListenable`，便于宿主响应式订阅引擎能力变化。
+- **构建元数据对齐**：同步 `pubspec.yaml`、`ios/cn_universal_map.podspec` 与 `android/build.gradle` 版本号为 `0.6.4` 并清理占位邮箱。
+
+## [0.6.3] - 2026-12-14
+
+### Added
+- 新增 `MapBottomSafeMetrics` 跨端底部安全区统一契约、`MapCapabilities.attributionBandHeight` 与 iOS 原生 `layoutMargins` 越界夹紧保护。
+
+## [0.6.2] - 2026-12-14
+
+### Added
+- 双端导航折线支持外描边（casing）、自适应方向箭头与已驶过路段透明擦除。
+
+## [0.6.1] - 2026-12-14
+
+### Fixed
+- iOS `ExternalMapLauncher` 切换为 `MKMapItem.openMaps(with:launchOptions:)` 原生唤起苹果地图，提升兼容性。
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

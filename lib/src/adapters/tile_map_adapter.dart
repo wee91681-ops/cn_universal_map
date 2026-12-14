@@ -1368,15 +1368,18 @@ class _NavigationPolylinePainter extends CustomPainter {
     final splitIdx = progress.passedSegmentIndex.clamp(0, pts.length - 2);
     final splitScreen = camera.latLngToScreenOffset(progress.displaySplitPoint);
 
-    // 1. 已走过段：0 .. splitIdx -> splitScreen（透明色直接跳过实现擦除）
-    if (progress.passedColor.a > 0) {
-      final passedPath = Path();
-      var inPassedSubpath = false;
-      var p0 = camera.latLngToScreenOffset(pts.first);
-      for (var i = 0; i <= splitIdx; i++) {
-        final p1 = i == splitIdx
-            ? splitScreen
-            : camera.latLngToScreenOffset(pts[i + 1]);
+    // 1. 已走过段：0 .. splitIdx -> splitScreen（累计屏幕长度用于锚定未走段箭头相位；透明色跳过绘制实现擦除）
+    final drawPassed = progress.passedColor.a > 0;
+    final passedPath = drawPassed ? Path() : null;
+    var inPassedSubpath = false;
+    var passedScreenLength = 0.0;
+    var p0 = camera.latLngToScreenOffset(pts.first);
+    for (var i = 0; i <= splitIdx; i++) {
+      final p1 = i == splitIdx
+          ? splitScreen
+          : camera.latLngToScreenOffset(pts[i + 1]);
+      passedScreenLength += (p1 - p0).distance;
+      if (passedPath != null) {
         if (Rect.fromPoints(p0, p1).overlaps(clipRect)) {
           if (!inPassedSubpath) {
             passedPath.moveTo(p0.dx, p0.dy);
@@ -1386,9 +1389,11 @@ class _NavigationPolylinePainter extends CustomPainter {
         } else {
           inPassedSubpath = false;
         }
-        p0 = p1;
       }
+      p0 = p1;
+    }
 
+    if (passedPath != null) {
       final passedPaint = Paint()
         ..color = progress.passedColor
         ..style = PaintingStyle.stroke
@@ -1399,11 +1404,11 @@ class _NavigationPolylinePainter extends CustomPainter {
       _drawStyledPath(canvas, passedPath, passedPaint, source.dashPattern);
     }
 
-    // 2. 未走剩余段：splitScreen -> pts[splitIdx + 1 .. N - 1]（仅在此段绘制 48dp 方向箭头）
+    // 2. 未走剩余段：splitScreen -> pts[splitIdx + 1 .. N - 1]（箭头相位按路线起点锚定，绝不随车蠕动）
     final remPath = Path();
     final arrowPath = Path();
     var inRemSubpath = false;
-    var carryDistance = _stepPx * 0.5;
+    var carryDistance = (_stepPx * 0.5 - passedScreenLength) % _stepPx;
     var prev = splitScreen;
     for (var i = splitIdx + 1; i < pts.length; i++) {
       final curr = camera.latLngToScreenOffset(pts[i]);

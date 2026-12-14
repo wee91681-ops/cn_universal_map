@@ -122,11 +122,14 @@ final class AppleMapMarkerManager {
         return cache
     }()
 
+    private static let maxBytesIconCacheCount = 256
+
     private weak var mapView: MKMapView?
     private let registrar: FlutterPluginRegistrar
     private var annotationsById: [String: CnMapPointAnnotation] = [:]
-    /// 当前地图实例专属的动态字节图标缓存（按 `iconCacheKey` 复用）。
+    /// 当前地图实例专属的动态字节图标缓存（按 `iconCacheKey` 复用，带 LRU 上限防长会话内存增长）。
     private var bytesIconCache: [String: UIImage] = [:]
+    private var bytesIconOrder: [String] = []
 
     init(mapView: MKMapView, registrar: FlutterPluginRegistrar) {
         self.mapView = mapView
@@ -137,16 +140,56 @@ final class AppleMapMarkerManager {
         guard let icons = icons, !icons.isEmpty else { return }
         let scale = max(mapView?.traitCollection.displayScale ?? 3.0, 1.0)
         for (cacheKey, typedData) in icons {
-            if bytesIconCache[cacheKey] != nil { continue }
+            if bytesIconCache[cacheKey] != nil {
+                touchBytesIconKey(cacheKey)
+                continue
+            }
             if let image = UIImage(data: typedData.data, scale: scale) {
                 bytesIconCache[cacheKey] = image
+                touchBytesIconKey(cacheKey)
+            }
+        }
+    }
+
+    private func touchBytesIconKey(_ key: String) {
+        if let idx = bytesIconOrder.firstIndex(of: key) {
+            bytesIconOrder.remove(at: idx)
+        }
+        bytesIconOrder.append(key)
+    }
+
+    private func evictBytesIcons(_ keys: [String]) {
+        guard !keys.isEmpty else { return }
+        let activeKeys = Set(annotationsById.values.compactMap(\.iconCacheKey))
+        for key in keys where !activeKeys.contains(key) {
+            bytesIconCache.removeValue(forKey: key)
+            if let idx = bytesIconOrder.firstIndex(of: key) {
+                bytesIconOrder.remove(at: idx)
+            }
+        }
+    }
+
+    private func trimBytesIconCacheIfNeeded() {
+        guard bytesIconCache.count > Self.maxBytesIconCacheCount else { return }
+        let activeKeys = Set(annotationsById.values.compactMap(\.iconCacheKey))
+        var idx = 0
+        while bytesIconCache.count > Self.maxBytesIconCacheCount && idx < bytesIconOrder.count {
+            let candidate = bytesIconOrder[idx]
+            if activeKeys.contains(candidate) {
+                idx += 1
+            } else {
+                bytesIconOrder.remove(at: idx)
+                bytesIconCache.removeValue(forKey: candidate)
             }
         }
     }
 
     func applyInitial(markers: [[String: Any]]?, icons: [String: FlutterStandardTypedData]?) {
         registerIcons(icons)
-        guard let markers = markers, !markers.isEmpty else { return }
+        guard let markers = markers, !markers.isEmpty else {
+            trimBytesIconCacheIfNeeded()
+            return
+        }
         sync(add: markers, update: [], removeIds: [], icons: nil)
     }
 
@@ -154,7 +197,8 @@ final class AppleMapMarkerManager {
         add: [[String: Any]],
         update: [[String: Any]],
         removeIds: [String],
-        icons: [String: FlutterStandardTypedData]?
+        icons: [String: FlutterStandardTypedData]?,
+        evictIconKeys: [String] = []
     ) {
         registerIcons(icons)
         guard let mapView = mapView else { return }
@@ -217,6 +261,11 @@ final class AppleMapMarkerManager {
                 mapView.addAnnotation(model)
             }
         }
+
+        if !evictIconKeys.isEmpty {
+            evictBytesIcons(evictIconKeys)
+        }
+        trimBytesIconCacheIfNeeded()
     }
 
     func annotationView(
@@ -238,6 +287,7 @@ final class AppleMapMarkerManager {
     func clearInstanceResources() {
         annotationsById.removeAll()
         bytesIconCache.removeAll()
+        bytesIconOrder.removeAll()
     }
 
     private func parseAnnotation(_ dict: [String: Any]) -> CnMapPointAnnotation? {

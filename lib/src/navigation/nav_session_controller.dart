@@ -350,6 +350,7 @@ class NavSessionController
 
   void dispose() {
     if (_isDisposed) return;
+    final wasActive = _isSessionActive;
     _isDisposed = true;
     _isSessionActive = false;
     _rerouteRequestSeq++;
@@ -360,6 +361,16 @@ class NavSessionController
     _takeoverSub = null;
     _locationSub?.cancel();
     _locationSub = null;
+    if (wasActive) {
+      unawaited(
+        renderer
+            .clearNavigationSession(
+              polylineId: routePolylineId,
+              resetPitchToZero: true,
+            )
+            .catchError((Object _) {}),
+      );
+    }
     _stateNotifier.dispose();
   }
 

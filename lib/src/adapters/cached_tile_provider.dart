@@ -120,11 +120,13 @@ class _CachedTileImageProvider
     _CachedTileImageProvider key,
     ImageDecoderCallback decode,
   ) async {
+    var hasCachedFile = false;
     try {
       final file = await key.cacheManager.getSingleFile(
         key.url,
         headers: key.headers,
       );
+      hasCachedFile = true;
       final bytes = await file.readAsBytes();
       if (bytes.isEmpty) {
         throw StateError('Empty tile image bytes for ${key.url}');
@@ -132,6 +134,12 @@ class _CachedTileImageProvider
       final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       return await decode(buffer);
     } catch (error, stackTrace) {
+      if (hasCachedFile) {
+        // 清理 0 字节或损坏的磁盘缓存文件，避免 30 天内持续解码失败
+        unawaited(
+          key.cacheManager.removeFile(key.url).catchError((Object _) {}),
+        );
+      }
       CnUniversalMap.log(
         MapLogLevel.debug,
         '[CachedTileProvider] 瓦片加载失败: ${key.url}',

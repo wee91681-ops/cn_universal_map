@@ -1,13 +1,13 @@
 Pod::Spec.new do |s|
   s.name             = 'cn_universal_map'
-  s.version          = '0.6.2'
+  s.version          = '0.6.4'
   s.summary          = 'Cross-platform unified China map plugin for Flutter (iOS MapKit + Android tiles).'
   s.description      = <<-DESC
 Unified China map Flutter plugin providing native iOS MapKit vector rendering (120Hz, native dark mode, heading blue dot) with SwiftPM and CocoaPods dual packaging.
                        DESC
   s.homepage         = 'https://github.com/wee91681-ops/cn_universal_map'
   s.license          = { :file => '../LICENSE' }
-  s.author           = { 'cn_universal_map' => 'dev@example.com' }
+  s.author           = { 'cn_universal_map' => 'noreply@yazihe.cn' }
   s.source           = { :path => '.' }
   # 与 SwiftPM 共享同一套 Swift 源码目录，零文件重复
   s.source_files     = 'cn_universal_map/Sources/cn_universal_map/**/*'

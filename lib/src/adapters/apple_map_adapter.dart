@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -161,8 +162,11 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
   final Map<String, _MarkerRenderSnapshot> _syncedMarkers =
       <String, _MarkerRenderSnapshot>{};
 
-  /// 已同步至原生层的字节图标 cacheKey 集合（同一 cacheKey 全局只传一次）。
-  final Set<String> _uploadedIconKeys = <String>{};
+  /// 单地图实例字节图标缓存上限（与原生端 LRU 上限保持一致，防止长会话内存泄漏）。
+  static const int _maxUploadedIconKeys = 256;
+
+  /// 已同步至原生层的字节图标 cacheKey 有序集合（LRU 热度维护，同一活跃 cacheKey 仅传一次）。
+  final LinkedHashSet<String> _uploadedIconKeys = LinkedHashSet<String>();
 
   /// 已同步至原生层的折线快照。
   final Map<String, _PolylineRenderSnapshot> _syncedPolylines =
@@ -254,12 +258,35 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
 
   void _collectNewIconBytes(MapMarker marker, Map<String, Uint8List> outIcons) {
     final icon = marker.icon;
-    if (icon != null &&
-        icon.bytes != null &&
-        !_uploadedIconKeys.contains(icon.cacheKey)) {
-      _uploadedIconKeys.add(icon.cacheKey);
-      outIcons[icon.cacheKey] = icon.bytes!;
+    if (icon != null && icon.bytes != null) {
+      final key = icon.cacheKey;
+      if (_uploadedIconKeys.remove(key)) {
+        _uploadedIconKeys.add(key); // 刷新 LRU 热度
+      } else {
+        _uploadedIconKeys.add(key);
+        outIcons[key] = icon.bytes!;
+      }
     }
+  }
+
+  List<String> _evictOverflowIconKeys() {
+    if (_uploadedIconKeys.length <= _maxUploadedIconKeys) {
+      return const <String>[];
+    }
+    final activeKeys = <String>{
+      for (final snap in _syncedMarkers.values)
+        if (snap.iconCacheKey != null) snap.iconCacheKey!,
+    };
+    final evicted = <String>[];
+    final targetEvict = _uploadedIconKeys.length - _maxUploadedIconKeys;
+    for (final key in _uploadedIconKeys.toList(growable: false)) {
+      if (evicted.length >= targetEvict) break;
+      if (!activeKeys.contains(key)) {
+        _uploadedIconKeys.remove(key);
+        evicted.add(key);
+      }
+    }
+    return evicted;
   }
 
   void _onPlatformViewCreated(int viewId) {
@@ -400,7 +427,12 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
       }
     }
 
-    if (addList.isEmpty && updateList.isEmpty && removeIds.isEmpty) {
+    final evictIconKeys = _evictOverflowIconKeys();
+
+    if (addList.isEmpty &&
+        updateList.isEmpty &&
+        removeIds.isEmpty &&
+        evictIconKeys.isEmpty) {
       return null;
     }
 
@@ -409,6 +441,7 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
       'update': updateList,
       'removeIds': removeIds,
       if (newIcons.isNotEmpty) 'icons': newIcons,
+      if (evictIconKeys.isNotEmpty) 'evictIconKeys': evictIconKeys,
     };
   }
 

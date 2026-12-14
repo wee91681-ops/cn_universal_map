@@ -176,5 +176,30 @@ void main() {
       expect(tileMetrics.floatingControlsBottom, 160.0);
       expect(tileMetrics.cameraBottomObstruction, 150.0);
     });
+
+    test('capabilitiesListenable 在 attachBackend 与 detachBackend 时同步通知', () {
+      final controller = UniversalMapController();
+      final history = <MapCapabilities>[];
+      controller.capabilitiesListenable.addListener(() {
+        history.add(controller.capabilitiesListenable.value);
+      });
+
+      // 测试环境未挂载默认回退瓦片引擎能力
+      expect(controller.capabilities.attributionBandHeight, 0.0);
+      expect(controller.capabilitiesListenable.value, controller.capabilities);
+
+      final backend = _FakeBackend();
+      controller.attachBackend(backend);
+      expect(controller.capabilities, MapCapabilities.appleMapKit);
+      expect(controller.capabilitiesListenable.value, MapCapabilities.appleMapKit);
+      expect(history, [MapCapabilities.appleMapKit]);
+
+      controller.detachBackend(backend);
+      expect(controller.capabilities.attributionBandHeight, 0.0);
+      expect(controller.capabilitiesListenable.value, controller.capabilities);
+      expect(history.length, 2);
+
+      controller.dispose();
+    });
   });
 }
