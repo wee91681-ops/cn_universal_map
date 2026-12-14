@@ -113,6 +113,56 @@ final class CnMapAnnotationView: MKAnnotationView {
     }
 }
 
+/// 自定义简洁数字聚合徽章视图（替代系统红针及冗长成员副标题，视觉统一且不遮挡路网）。
+private final class CnMapClusterAnnotationView: MKAnnotationView {
+    static let reuseIdentifier = "cn_universal_map_cluster"
+
+    private let badgeView = UIView()
+    private let countLabel = UILabel()
+
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        canShowCallout = false
+        displayPriority = .required
+        collisionMode = .circle
+        zPriority = .max
+        backgroundColor = .clear
+
+        badgeView.backgroundColor = UIColor(red: 1.0, green: 0.42, blue: 0.0, alpha: 1.0)
+        badgeView.layer.borderColor = UIColor.white.cgColor
+        badgeView.layer.borderWidth = 2.0
+        badgeView.layer.shadowColor = UIColor.black.cgColor
+        badgeView.layer.shadowOpacity = 0.24
+        badgeView.layer.shadowRadius = 4.0
+        badgeView.layer.shadowOffset = CGSize(width: 0, height: 2)
+        badgeView.isUserInteractionEnabled = false
+
+        countLabel.textColor = .white
+        countLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .bold)
+        countLabel.textAlignment = .center
+        countLabel.isUserInteractionEnabled = false
+
+        badgeView.addSubview(countLabel)
+        addSubview(badgeView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder aDecoder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(count: Int) {
+        let text = count > 99 ? "99+" : "\(count)"
+        countLabel.text = text
+        let diameter: CGFloat = count >= 100 ? 38.0 : (count >= 10 ? 34.0 : 30.0)
+        frame = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+        badgeView.frame = bounds
+        badgeView.layer.cornerRadius = diameter * 0.5
+        countLabel.frame = bounds
+        centerOffset = .zero
+    }
+}
+
 /// 标点管理器：负责增量增删改、`cacheKey` 共享图像缓存与 Flutter `3.0x/2.0x` Retina 高分屏解码。
 final class AppleMapMarkerManager {
     /// 全局共享 Flutter Asset 与默认矢量针图标缓存（由 NSCache 自动管理内存压力，单地图销毁时不清空）。
@@ -272,6 +322,17 @@ final class AppleMapMarkerManager {
         for mapView: MKMapView,
         annotation: MKAnnotation
     ) -> MKAnnotationView? {
+        if let cluster = annotation as? MKClusterAnnotation {
+            let view = (mapView.dequeueReusableAnnotationView(
+                withIdentifier: CnMapClusterAnnotationView.reuseIdentifier
+            ) as? CnMapClusterAnnotationView) ?? CnMapClusterAnnotationView(
+                annotation: cluster,
+                reuseIdentifier: CnMapClusterAnnotationView.reuseIdentifier
+            )
+            view.annotation = cluster
+            view.configure(count: cluster.memberAnnotations.count)
+            return view
+        }
         guard let model = annotation as? CnMapPointAnnotation else { return nil }
         let view = (mapView.dequeueReusableAnnotationView(
             withIdentifier: CnMapAnnotationView.reuseIdentifier

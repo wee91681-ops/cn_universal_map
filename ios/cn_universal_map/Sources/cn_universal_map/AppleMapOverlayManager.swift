@@ -205,8 +205,19 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         let padMapPoints = padScreenPt * invScale
         let expandedRect = mapRect.insetBy(dx: -padMapPoints, dy: -padMapPoints)
 
-        let scaledLineWidth = lineWidthScreenPt / zoomScale
-        let scaledBorderWidth = (lineWidthScreenPt + borderWidthScreenPt * 2.0) / zoomScale
+        let roadWidth = MKRoadWidthAtZoomScale(zoomScale)
+        let rawLineWidth = lineWidthScreenPt / zoomScale
+        // 中高缩放层级（导航/街道级）按系统路宽平滑钳制，抑制 MapKit 离散 2^k 瓦片切换导致的线宽突变
+        let scaledLineWidth: CGFloat
+        if zoomScale >= 0.0625 && roadWidth > 0.1 {
+            let minW = roadWidth * 0.65
+            let maxW = roadWidth * 1.15
+            scaledLineWidth = min(max(rawLineWidth, minW), maxW)
+        } else {
+            scaledLineWidth = rawLineWidth
+        }
+        let widthRatio = rawLineWidth > 1e-6 ? (scaledLineWidth / rawLineWidth) : 1.0
+        let scaledBorderWidth = scaledLineWidth + (borderWidthScreenPt * 2.0 / zoomScale) * widthRatio
         let scaledDash = dashLengthsScreenPt?.map { max(1.0, $0) / zoomScale }
 
         guard let prog = progress else {

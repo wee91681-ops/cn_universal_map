@@ -2,6 +2,12 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.5] - 2026-12-15
+
+### Improved
+- **iOS 自定义数字聚合徽章**：新增 `CnMapClusterAnnotationView`，替换 MapKit 默认红色系统针与冗长成员副标题，展示简洁高对比活力橙圆形数字徽章（`2`–`99+`）。
+- **iOS 导航/街道级线宽平滑稳定**：`DirectionArrowPolylineRenderer` 在中高缩放级别引入基于 `MKRoadWidthAtZoomScale` 的平滑宽度钳制，减轻离散 `2^k` 瓦片切换与 3D 俯仰时的线宽跳变感。
+
 ## [0.6.4] - 2026-12-15
 
 ### Fixed
