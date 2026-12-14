@@ -1,0 +1,438 @@
+package cn.universal.map.cn_universal_map;
+
+import android.content.Context;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+
+import io.flutter.plugin.common.BinaryMessenger;
+import io.flutter.plugin.common.MethodCall;
+import io.flutter.plugin.common.MethodChannel;
+
+/**
+ * Android 原生导航 TTS 播报与音频焦点管理器（纯 Java 实现，零 Kotlin 依赖）。
+ *
+ * <p>核心防线：
+ * <ul>
+ *   <li>使用 {@code applicationContext} 初始化 {@link TextToSpeech}，杜绝 Activity 泄漏；</li>
+ *   <li>国产 ROM 冷启动单槽待播缓冲：{@code onInit} 完成前到达的首句指令自动排队并在就绪后补播；</li>
+ *   <li>VoIP / WebRTC 通话保护：{@code MODE_IN_COMMUNICATION} / {@code MODE_IN_CALL} 默认不抢焦点；</li>
+ *   <li>API 26+ {@link AudioFocusRequest} 与旧版双分支兼容（{@code AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK}）；</li>
+ *   <li>{@code tts.speak() != SUCCESS} 同步立即释放焦点 + 单句 {@code 15s} 超时看门狗，彻底杜绝背景音乐永久半静音。</li>
+ * </ul>
+ */
+final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
+    static final String CHANNEL_NAME = "cn_universal_map/tts";
+    private static final long WATCHDOG_TIMEOUT_MS = 15_000L;
+
+    private enum InitState {
+        UNINITIALIZED,
+        INITIALIZING,
+        READY,
+        LANGUAGE_UNSUPPORTED,
+        FAILED
+    }
+
+    private static final class PendingUtterance {
+        final String text;
+        final boolean interrupt;
+        final double speechRate;
+        final double volume;
+        final boolean speakDuringCall;
+
+        PendingUtterance(
+                String text,
+                boolean interrupt,
+                double speechRate,
+                double volume,
+                boolean speakDuringCall) {
+            this.text = text;
+            this.interrupt = interrupt;
+            this.speechRate = speechRate;
+            this.volume = volume;
+            this.speakDuringCall = speakDuringCall;
+        }
+    }
+
+    private final Context appContext;
+    private final MethodChannel channel;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AudioManager audioManager;
+    private final AtomicLong utteranceCounter = new AtomicLong(0);
+
+    @Nullable
+    private TextToSpeech tts;
+    private InitState initState = InitState.UNINITIALIZED;
+    @Nullable
+    private PendingUtterance pendingUtterance;
+    private final List<Runnable> pendingInitCallbacks = new ArrayList<>();
+    @Nullable
+    private String activeUtteranceId;
+    private boolean holdsAudioFocus = false;
+    @Nullable
+    private AudioFocusRequest audioFocusRequestOreo;
+    private boolean isDisposed = false;
+
+    private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS
+                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            stopSpeakingAndReleaseFocus();
+        }
+    };
+
+    private final Runnable focusWatchdogRunnable = this::stopSpeakingAndReleaseFocus;
+
+    AndroidNavTtsHandler(@NonNull Context context, @NonNull BinaryMessenger messenger) {
+        this.appContext = context.getApplicationContext();
+        this.audioManager = (AudioManager) this.appContext.getSystemService(Context.AUDIO_SERVICE);
+        this.channel = new MethodChannel(messenger, CHANNEL_NAME);
+        this.channel.setMethodCallHandler(this);
+    }
+
+    @Override
+    public void onMethodCall(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
+        if (isDisposed) {
+            result.success(null);
+            return;
+        }
+        switch (call.method) {
+            case "tts#isAvailable":
+                handleIsAvailable(result);
+                break;
+            case "tts#speak":
+                result.success(handleSpeak(call));
+                break;
+            case "tts#stop":
+                pendingUtterance = null;
+                stopSpeakingAndReleaseFocus();
+                result.success(null);
+                break;
+            default:
+                result.notImplemented();
+                break;
+        }
+    }
+
+    private void handleIsAvailable(@NonNull MethodChannel.Result result) {
+        if (initState == InitState.READY) {
+            result.success(true);
+            return;
+        }
+        if (initState == InitState.LANGUAGE_UNSUPPORTED || initState == InitState.FAILED) {
+            result.success(false);
+            return;
+        }
+        ensureTtsInitializing(() -> result.success(initState == InitState.READY));
+    }
+
+    @NonNull
+    private String handleSpeak(@NonNull MethodCall call) {
+        Object rawArgs = call.arguments;
+        if (!(rawArgs instanceof Map)) {
+            return "failed";
+        }
+        @SuppressWarnings("unchecked")
+        Map<String, Object> args = (Map<String, Object>) rawArgs;
+        Object rawText = args.get("text");
+        if (!(rawText instanceof String)) {
+            return "failed";
+        }
+        String text = ((String) rawText).trim();
+        if (text.isEmpty()) {
+            return "spoken";
+        }
+
+        boolean interrupt = Boolean.TRUE.equals(args.get("interrupt"));
+        boolean speakDuringCall = Boolean.TRUE.equals(args.get("speakDuringCall"));
+        double rate = args.get("speechRate") instanceof Number
+                ? ((Number) args.get("speechRate")).doubleValue()
+                : 0.52;
+        double volume = args.get("volume") instanceof Number
+                ? ((Number) args.get("volume")).doubleValue()
+                : 1.0;
+
+        if (isVoiceCallActive() && !speakDuringCall) {
+            return "skipped_in_call";
+        }
+
+        if (initState == InitState.UNINITIALIZED || initState == InitState.INITIALIZING) {
+            pendingUtterance = new PendingUtterance(text, interrupt, rate, volume, speakDuringCall);
+            ensureTtsInitializing(null);
+            return "queued";
+        }
+        if (initState == InitState.LANGUAGE_UNSUPPORTED) {
+            return "language_unsupported";
+        }
+        if (initState != InitState.READY || tts == null) {
+            return "unavailable";
+        }
+
+        return speakNow(text, interrupt, rate, volume, speakDuringCall);
+    }
+
+    private void ensureTtsInitializing(@Nullable Runnable onCompleteCallback) {
+        if (onCompleteCallback != null) {
+            pendingInitCallbacks.add(onCompleteCallback);
+        }
+        if (initState == InitState.INITIALIZING) {
+            return;
+        }
+        initState = InitState.INITIALIZING;
+        try {
+            tts = new TextToSpeech(appContext, status -> mainHandler.post(() -> {
+                if (isDisposed || tts == null) {
+                    initState = InitState.FAILED;
+                    flushInitCallbacks();
+                    return;
+                }
+                if (status != TextToSpeech.SUCCESS) {
+                    initState = InitState.FAILED;
+                    pendingUtterance = null;
+                    flushInitCallbacks();
+                    return;
+                }
+                int langRes;
+                try {
+                    langRes = tts.setLanguage(Locale.SIMPLIFIED_CHINESE);
+                } catch (Throwable t) {
+                    langRes = TextToSpeech.LANG_NOT_SUPPORTED;
+                }
+                if (langRes == TextToSpeech.LANG_MISSING_DATA
+                        || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    initState = InitState.LANGUAGE_UNSUPPORTED;
+                    pendingUtterance = null;
+                    flushInitCallbacks();
+                    return;
+                }
+
+                attachProgressListener(tts);
+                initState = InitState.READY;
+                PendingUtterance buffered = pendingUtterance;
+                pendingUtterance = null;
+                if (buffered != null) {
+                    speakNow(
+                            buffered.text,
+                            buffered.interrupt,
+                            buffered.speechRate,
+                            buffered.volume,
+                            buffered.speakDuringCall);
+                }
+                flushInitCallbacks();
+            }));
+        } catch (Throwable t) {
+            initState = InitState.FAILED;
+            pendingUtterance = null;
+            flushInitCallbacks();
+        }
+    }
+
+    private void flushInitCallbacks() {
+        if (pendingInitCallbacks.isEmpty()) return;
+        List<Runnable> callbacks = new ArrayList<>(pendingInitCallbacks);
+        pendingInitCallbacks.clear();
+        if (isDisposed) return;
+        for (Runnable cb : callbacks) {
+            cb.run();
+        }
+    }
+
+    private void attachProgressListener(@NonNull TextToSpeech engine) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+            try {
+                engine.setAudioAttributes(attrs);
+            } catch (Throwable ignored) {
+                // 部分定制 ROM 可能拒绝自定义 AudioAttributes，忽略即可
+            }
+        }
+
+        engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override
+            public void onStart(String utteranceId) {}
+
+            @Override
+            public void onDone(String utteranceId) {
+                onUtteranceTerminated(utteranceId);
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public void onError(String utteranceId) {
+                onUtteranceTerminated(utteranceId);
+            }
+
+            @Override
+            public void onError(String utteranceId, int errorCode) {
+                onUtteranceTerminated(utteranceId);
+            }
+
+            @Override
+            public void onStop(String utteranceId, boolean interrupted) {
+                onUtteranceTerminated(utteranceId);
+            }
+        });
+    }
+
+    private void onUtteranceTerminated(@Nullable String utteranceId) {
+        mainHandler.post(() -> {
+            if (isDisposed) return;
+            if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                activeUtteranceId = null;
+                mainHandler.removeCallbacks(focusWatchdogRunnable);
+                abandonAudioFocusIfHeld();
+            } else if (tts != null && !tts.isSpeaking()) {
+                activeUtteranceId = null;
+                mainHandler.removeCallbacks(focusWatchdogRunnable);
+                abandonAudioFocusIfHeld();
+            }
+        });
+    }
+
+    @NonNull
+    private String speakNow(
+            @NonNull String text,
+            boolean interrupt,
+            double normalizedRate,
+            double volume,
+            boolean speakDuringCall) {
+        TextToSpeech engine = tts;
+        if (engine == null) {
+            return "unavailable";
+        }
+        boolean inCall = isVoiceCallActive();
+        if (inCall && !speakDuringCall) {
+            return "skipped_in_call";
+        }
+
+        // 通话态下混音轻播不抢占通话音频焦点；常规态下申请 MAY_DUCK 压低背景音乐
+        if (!inCall) {
+            requestTransientMayDuckFocus();
+        }
+
+        float androidRate = Math.max(0.5f, Math.min(2.0f, (float) (normalizedRate * 2.0)));
+        float clampedVol = Math.max(0.0f, Math.min(1.0f, (float) volume));
+        String utteranceId = "cn_nav_utt_" + utteranceCounter.incrementAndGet();
+        activeUtteranceId = utteranceId;
+
+        Bundle params = new Bundle();
+        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, clampedVol);
+
+        int queueMode = interrupt ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD;
+        int speakResult;
+        try {
+            engine.setSpeechRate(androidRate);
+            speakResult = engine.speak(text, queueMode, params, utteranceId);
+        } catch (Throwable t) {
+            speakResult = TextToSpeech.ERROR;
+        }
+
+        // 红线防死锁：一旦 speak() 返回非 SUCCESS，同步立即释放音频焦点
+        if (speakResult != TextToSpeech.SUCCESS) {
+            activeUtteranceId = null;
+            mainHandler.removeCallbacks(focusWatchdogRunnable);
+            abandonAudioFocusIfHeld();
+            return "failed";
+        }
+
+        mainHandler.removeCallbacks(focusWatchdogRunnable);
+        mainHandler.postDelayed(focusWatchdogRunnable, WATCHDOG_TIMEOUT_MS);
+        return "spoken";
+    }
+
+    private boolean isVoiceCallActive() {
+        if (audioManager == null) return false;
+        int mode = audioManager.getMode();
+        return mode == AudioManager.MODE_IN_COMMUNICATION
+                || mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_RINGTONE;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void requestTransientMayDuckFocus() {
+        if (audioManager == null || holdsAudioFocus) return;
+        int res;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (audioFocusRequestOreo == null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                audioFocusRequestOreo = new AudioFocusRequest.Builder(
+                                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
+                        .build();
+            }
+            res = audioManager.requestAudioFocus(audioFocusRequestOreo);
+        } else {
+            res = audioManager.requestAudioFocus(
+                    focusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
+        }
+        holdsAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void abandonAudioFocusIfHeld() {
+        if (audioManager == null || !holdsAudioFocus) return;
+        holdsAudioFocus = false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequestOreo != null) {
+                audioManager.abandonAudioFocusRequest(audioFocusRequestOreo);
+            } else {
+                audioManager.abandonAudioFocus(focusChangeListener);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void stopSpeakingAndReleaseFocus() {
+        activeUtteranceId = null;
+        mainHandler.removeCallbacks(focusWatchdogRunnable);
+        if (tts != null) {
+            try {
+                tts.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+        abandonAudioFocusIfHeld();
+    }
+
+    void dispose() {
+        if (isDisposed) return;
+        isDisposed = true;
+        channel.setMethodCallHandler(null);
+        pendingUtterance = null;
+        pendingInitCallbacks.clear();
+        activeUtteranceId = null;
+        mainHandler.removeCallbacksAndMessages(null);
+        if (tts != null) {
+            try {
+                tts.stop();
+                tts.shutdown();
+            } catch (Throwable ignored) {
+            }
+            tts = null;
+        }
+        abandonAudioFocusIfHeld();
+    }
+}

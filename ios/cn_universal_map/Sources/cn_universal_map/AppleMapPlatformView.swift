@@ -242,6 +242,7 @@ private struct AppliedCameraSnapshot {
 private enum CameraOwnership {
     case guarding(spec: CameraSpec, applied: AppliedCameraSnapshot, corrections: Int)
     case animatingApi(spec: CameraSpec, corrections: Int)
+    case navigationFollowing(followToken: Int)
     case userControlled
 }
 
@@ -253,6 +254,7 @@ private struct PendingMapSpec {
     var polylines = OrderedPayloadStore()
     var circles = OrderedPayloadStore()
     var polygons = OrderedPayloadStore()
+    var navFrame: (args: [String: Any], allowFollow: Bool)?
 }
 
 /// 已完成真实非零尺寸实例化的运行时地图上下文（编译期杜绝未挂载空解包）。
@@ -260,6 +262,7 @@ private struct MountedMapContext {
     let mapView: MKMapView
     let markerManager: AppleMapMarkerManager
     let overlayManager: AppleMapOverlayManager
+    let navigationController: AppleMapNavigationController
     var lastAppliedSize: CGSize
 }
 
@@ -301,6 +304,10 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     private var lastMoveEmitTimestamp: CFTimeInterval = 0
     private let minMoveEmitInterval: CFTimeInterval = 1.0 / 30.0
     private var trailingMoveWorkItem: DispatchWorkItem?
+
+    /// 高频导航单调递增水位（永不归零，防 ABA 在途残帧复活）。
+    private var lastAppliedFrameSeq: Int = 0
+    private var releasedFollowToken: Int = 0
 
     private var tapGesture: UITapGestureRecognizer?
 
@@ -360,6 +367,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         let callbacks = pendingReadyResults
         if Thread.isMainThread {
             ch.setMethodCallHandler(nil)
+            ctx?.navigationController.dispose()
             for cb in callbacks {
                 cb(nil)
             }
@@ -372,6 +380,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         } else {
             DispatchQueue.main.async {
                 ch.setMethodCallHandler(nil)
+                ctx?.navigationController.dispose()
                 for cb in callbacks {
                     cb(nil)
                 }
@@ -464,7 +473,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                 )
                 debugLog("[Lifecycle] Resized in guarding state (\(newBounds.width)x\(newBounds.height)), refreshed zoom=\(refreshed.zoom)")
 
-            case .userControlled:
+            case .userControlled where ctx.mapView.camera.pitch <= 0.1:
                 performProgrammaticMove {
                     AppleMapCameraHelper.moveCamera(
                         on: ctx.mapView,
@@ -478,7 +487,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     )
                 }
 
-            case .animatingApi:
+            case .navigationFollowing, .userControlled, .animatingApi:
                 break
             }
             return
@@ -528,11 +537,15 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
 
         let markerMgr = AppleMapMarkerManager(mapView: mkView, registrar: registrar)
         let overlayMgr = AppleMapOverlayManager(mapView: mkView)
+        let navCtrl = AppleMapNavigationController(mapView: mkView) { [weak self] block in
+            self?.performProgrammaticMove(block)
+        }
 
         mountedContext = MountedMapContext(
             mapView: mkView,
             markerManager: markerMgr,
             overlayManager: overlayMgr,
+            navigationController: navCtrl,
             lastAppliedSize: containerView.bounds.size
         )
 
@@ -554,6 +567,9 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             circles: initialCircles.isEmpty ? nil : initialCircles,
             polygons: initialPolygons.isEmpty ? nil : initialPolygons
         )
+        if let pendingNav = spec.navFrame {
+            navCtrl.syncFrame(pendingNav.args, allowCameraFollow: pendingNav.allowFollow, overlayManager: overlayMgr)
+        }
 
         if !pendingReadyResults.isEmpty {
             let readyPayload = currentCameraPayload(for: mkView, hasGesture: false)
@@ -631,6 +647,17 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                         emitSettledProgrammaticPayload(for: mapView)
                     }
                 }
+            }
+
+        case let .navigationFollowing(token):
+            releasedFollowToken = max(releasedFollowToken, token)
+            ctx.navigationController.stopCameraInterpolation()
+            cameraOwnership = .userControlled
+            performProgrammaticMove {
+                spec.apply(to: mapView, animated: animated)
+            }
+            if apiTransitionSeq == preSeq {
+                emitSettledProgrammaticPayload(for: mapView)
             }
 
         case .userControlled:
@@ -815,6 +842,35 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             }
             result(nil)
 
+        case "navigation#syncFrame":
+            let seq = (args["frameSeq"] as? NSNumber)?.intValue ?? 0
+            guard seq > lastAppliedFrameSeq else { result(nil); return }
+            lastAppliedFrameSeq = seq
+            let followToken = (args["followToken"] as? NSNumber)?.intValue ?? 0
+            let allowFollow = (args["camera"] != nil) && (followToken > releasedFollowToken)
+            if allowFollow { cameraOwnership = .navigationFollowing(followToken: followToken) }
+            if let ctx = mountedContext {
+                ctx.navigationController.syncFrame(args, allowCameraFollow: allowFollow, overlayManager: ctx.overlayManager)
+            } else {
+                pendingSpec?.navFrame = (args: args, allowFollow: allowFollow)
+            }
+            result(nil)
+
+        case "navigation#clear":
+            lastAppliedFrameSeq = max(lastAppliedFrameSeq, (args["clearSeq"] as? NSNumber)?.intValue ?? 0)
+            pendingSpec?.navFrame = nil
+            if case let .navigationFollowing(token) = cameraOwnership {
+                releasedFollowToken = max(releasedFollowToken, token)
+                cameraOwnership = .userControlled
+            }
+            if let ctx = mountedContext {
+                ctx.navigationController.clearSession(
+                    resetPitchToZero: (args["resetPitchToZero"] as? Bool) ?? true,
+                    polylineId: args["polylineId"] as? String, overlayManager: ctx.overlayManager
+                )
+            }
+            result(nil)
+
         case "map#dispose":
             disposeResources()
             result(nil)
@@ -878,6 +934,18 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             if preserveCameraOnMarginChange,
                mapView.bounds.width > 1.0,
                mapView.bounds.height > 1.0 {
+                let is3DCamera: Bool = {
+                    if case .navigationFollowing = cameraOwnership { return true }
+                    return mapView.camera.pitch > 0.1
+                }()
+                if is3DCamera {
+                    performProgrammaticMove {
+                        AppleMapCameraHelper.preserve3DCameraAcrossLayoutChange(on: mapView) {
+                            mapView.layoutMargins = targetMargins; mapView.layoutIfNeeded()
+                        }
+                    }
+                    return
+                }
                 let preCenter = AppleMapCameraHelper.physicalCenterCoordinate(for: mapView)
                 let preZoom = AppleMapCameraHelper.currentZoom(for: mapView)
                 let preHeading = mapView.camera.heading
@@ -905,7 +973,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                                 topOverlayHeight: 0.0,
                                 bottomOverlayHeight: 0.0
                             )
-                        case .animatingApi:
+                        case .animatingApi, .navigationFollowing:
                             break
                         }
                     }
@@ -961,6 +1029,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
 
         if let ctx = mountedContext {
             mountedContext = nil
+            ctx.navigationController.dispose()
             if let tap = tapGesture {
                 ctx.mapView.removeGestureRecognizer(tap)
                 tapGesture = nil
@@ -990,14 +1059,25 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         ])
     }
 
+    private func releaseNavigationFollowOnUserGesture() {
+        if case let .navigationFollowing(token) = cameraOwnership {
+            cameraOwnership = .userControlled
+            releasedFollowToken = max(releasedFollowToken, token)
+            mountedContext?.navigationController.stopCameraInterpolation()
+            channel.invokeMethod("event#onUserCameraTakeover", arguments: ["releasedFollowToken": token])
+        } else {
+            cameraOwnership = .userControlled
+        }
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         // 任何真实用户触摸均立即移交相机控制权，绝不与用户抢镜头
-        cameraOwnership = .userControlled
+        releaseNavigationFollowOnUserGesture()
 
         let mapView = mountedContext?.mapView
         var currentView: UIView? = touch.view
         while let v = currentView {
-            if v is MKAnnotationView || v is UIControl {
+            if (v is MKAnnotationView && !(v is CnNavPuckAnnotationView)) || v is UIControl {
                 return false
             }
             if #available(iOS 15.0, *), v is MKCompassButton {
@@ -1046,7 +1126,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             (hasActiveUserMapGesture() || (!isInvokingProgrammaticAPI && recentlyTouched))
 
         if isUserInitiated {
-            cameraOwnership = .userControlled
+            releaseNavigationFollowOnUserGesture()
             apiTransitionDepth = 0
             systemTransitionDepth = 0
             lastCameraMoveHasGesture = true
@@ -1066,12 +1146,16 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
-        guard !isDisposed, mountedContext != nil else { return }
+        guard !isDisposed, let ctx = mountedContext else { return }
+        ctx.navigationController.refreshPuckScreenRotation()
         if hasActiveUserMapGesture() {
-            cameraOwnership = .userControlled
+            releaseNavigationFollowOnUserGesture()
             apiTransitionDepth = 0
             systemTransitionDepth = 0
             lastCameraMoveHasGesture = true
+        }
+        if !lastCameraMoveHasGesture, case .navigationFollowing = cameraOwnership {
+            return
         }
 
         // 守卫态下若发生纯系统自发区域跳变，抑制中间脏帧向 Dart 泄漏
@@ -1105,7 +1189,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         }
 
         if effectiveHasGesture {
-            cameraOwnership = .userControlled
+            releaseNavigationFollowOnUserGesture()
         } else if wasApiTransition && apiTransitionDepth == 0 {
             // 编程接口动画正常落停：校验未被系统世界级重置劫持后，以动画终态刷新守卫快照
             if case let .animatingApi(spec, corrections) = cameraOwnership {
@@ -1148,9 +1232,13 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     )
                     return
                 }
-            case .userControlled:
+            case .userControlled, .navigationFollowing:
                 break
             }
+        }
+
+        if !effectiveHasGesture, case .navigationFollowing = cameraOwnership {
+            return
         }
 
         let payload = currentCameraPayload(for: mapView, hasGesture: effectiveHasGesture)
@@ -1208,15 +1296,16 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
-        if annotation is MKUserLocation {
-            return nil
+        if annotation is MKUserLocation { return nil }
+        if let puck = annotation as? CnNavPuckAnnotation {
+            return mountedContext?.navigationController.view(for: puck, on: mapView)
         }
         return mountedContext?.markerManager.annotationView(for: mapView, annotation: annotation)
     }
 
     func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
         guard !isDisposed, mountedContext != nil else { return }
-        cameraOwnership = .userControlled
+        releaseNavigationFollowOnUserGesture()
 
         if let cluster = view.annotation as? MKClusterAnnotation {
             mapView.deselectAnnotation(cluster, animated: false)

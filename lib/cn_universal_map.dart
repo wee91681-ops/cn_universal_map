@@ -20,11 +20,23 @@ export 'src/config/map_plugin_config.dart'
         MapPluginConfig,
         TileCoordSystem,
         TileSourceConfig;
-export 'src/controller/map_controller_backend.dart' show MapControllerBackend;
+export 'src/controller/map_controller_backend.dart'
+    show MapControllerBackend, NavigationControllerBackend;
 export 'src/controller/universal_map_controller.dart'
     show UniversalMapController;
 export 'src/coord/coord_transform.dart' show CoordTransform;
+export 'src/navigation/external_map_launcher.dart'
+    show ExternalMapLauncher, ExternalMapProvider, ExternalNavTravelMode;
+export 'src/navigation/nav_tts_service.dart'
+    show NavTtsService, NavTtsSpeakResult;
 export 'src/types/map_capabilities.dart' show MapCapabilities;
+export 'src/types/navigation_render_types.dart'
+    show
+        NavMapRenderer,
+        NavigationCameraTarget,
+        NavigationFrameUpdate,
+        NavigationPuckState,
+        PolylineProgressUpdate;
 export 'src/types/map_types.dart'
     show
         CameraCallback,

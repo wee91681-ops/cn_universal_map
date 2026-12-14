@@ -84,6 +84,11 @@ class TileSourceConfig {
   /// 可选自定义 `TileProvider`（便于宿主或测试完全接管瓦片加载）。
   final TileProvider? tileProviderOverride;
 
+  /// 底图瓦片源支持的最高原生缩放级别（默认 `18`）。
+  ///
+  /// 当相机缩放超过此级别（如导航跟车 `18.0~18.5`）时，引擎自动拉伸该级瓦片渲染，杜绝 404 灰块破图。
+  final int maxNativeZoom;
+
   const TileSourceConfig({
     required this.baseUrlTemplate,
     this.annotationUrlTemplate,
@@ -94,6 +99,7 @@ class TileSourceConfig {
     this.headers = const {},
     this.cacheManager,
     this.tileProviderOverride,
+    this.maxNativeZoom = 18,
   });
 
   /// 默认高德标准栅格瓦片配置（GCJ-02）。
@@ -102,6 +108,7 @@ class TileSourceConfig {
     Map<String, String> headers = const {},
     BaseCacheManager? cacheManager,
     TileProvider? tileProviderOverride,
+    int maxNativeZoom = 18,
   }) {
     return TileSourceConfig(
       baseUrlTemplate:
@@ -111,6 +118,7 @@ class TileSourceConfig {
       headers: headers,
       cacheManager: cacheManager,
       tileProviderOverride: tileProviderOverride,
+      maxNativeZoom: maxNativeZoom,
     );
   }
 
@@ -129,7 +137,8 @@ class TileSourceConfig {
         other.userAgentPackageName == userAgentPackageName &&
         mapEquals(other.headers, headers) &&
         identical(other.cacheManager, cacheManager) &&
-        identical(other.tileProviderOverride, tileProviderOverride);
+        identical(other.tileProviderOverride, tileProviderOverride) &&
+        other.maxNativeZoom == maxNativeZoom;
   }
 
   @override
@@ -143,6 +152,7 @@ class TileSourceConfig {
         Object.hashAll(headers.entries.map((e) => Object.hash(e.key, e.value))),
         identityHashCode(cacheManager),
         identityHashCode(tileProviderOverride),
+        maxNativeZoom,
       );
 }
 

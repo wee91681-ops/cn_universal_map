@@ -2,6 +2,29 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.0] - 2026-12-14
+
+### Added
+- **P0 高频原子导航渲染底座（零业务树重建）**：
+  - 新增 `NavigationFrameUpdate`、`NavigationCameraTarget`、`NavigationPuckState`、`PolylineProgressUpdate` 与极简 `NavMapRenderer` 桥接契约（由 `UniversalMapController` 直接实现）；高频原子帧采用进程级 `static` 全局单调递增 `frameSeq` / `followToken`，与冷启动 `_pendingCameraCommand` 物理隔离。
+  - **iOS 3D 跟车与双段无闪烁折线**：新增 `AppleMapNavigationController.swift`（`WeakDisplayLinkProxy` + 按需 60fps `CADisplayLink` 原子同拍 3D 相机与独立导航车标，手势即时接管并拦截在途旧帧、`disposeResources()` 与 `deinit` 双出口防泄漏）；`DirectionArrowPolylineRenderer` 改为堆指针 `UnfairLock` 保护与 `rawSegmentIndex` 锚定双段独立 `CGPath` 描边，支持主线程含 3D 透视裕度的翼展脏矩形局部刷新；`syncStoredOptions` 修改 `layoutMargins` 时深拷贝保留 3D `MKMapCamera` 俯仰角与距离。
+  - **Android 线性跟车、双段自定义绘制与防破图**：`TileMapAdapter` 完整透传 `attributionBottomInset` 并与 `bottomObstructionPx` / `topObstructionPx` 统一计算净舞台前瞻偏移；导航跟车采用 `Curves.linear` + 动态帧时长并抑制非手势相机事件风暴；新增独立 `ValueNotifier` 驱动的 `_NavigationPolylineLayer`（视口 AABB 剔除、零 `List.sublist` GC）与 `_NavigationPuckLayer`；`TileSourceConfig` 新增 `maxNativeZoom`（默认 `18`）防止 `z > 18` 404 灰块破图。
+  - `MapCapabilities` 新增 `supports3DPitch` 与 `supportsNavigationPuck`。
+- **P1 零后端依赖纯函数多途经点导航内核（独立出口 `package:cn_universal_map/navigation.dart`）**：
+  - 新增 `NavRoute`、`NavLeg`、`NavStep`、`NavLocation`、`NavState`、`NavRerouteRequest`、`NavRerouteProvider` 与 `NavRouteParser`。
+  - 新增 `NavEngine` 纯函数状态机：基于累计弧长二分查找的动态物理米数绑路窗口 + 航向一致性惩罚 + 全段重吸附兜底、重合退化点防御、乱序时间戳丢弃与 `5s` 隧道长间隔重置、多途经点 `NavLeg` 自动推进、车速自适应 `Time-to-Maneuver` 播报里程碑与 `< 80m` 短弯连贯合并。
+  - 内置 `ValhallaRouteParser`（原生支持 multi-leg `trip.legs` 与 5/6 位精度 `EncodedPolylineDecoder`）与 `SimplePolylineRouteParser`。
+  - 新增 `NavSessionController`：编排定位流、前后台生命周期渲染启停（后台零渲染但照常语音播报与重算、回前台 `Duration.zero` 瞬时补帧）以及 `6~8s` 单飞重算防雪崩闭环。
+- **P2 原生语音焦点守卫与外部地图逃生舱**：
+  - **iOS**：`Package.swift` 与 `.podspec` 双轨补齐 `AVFoundation` 链接；新增 `AppleNavTtsHandler.swift`（长生命周期 `AVSpeechSynthesizer` 单例、`.playAndRecord` 宿主 WebRTC/VoIP 通话共存护栏、三出口音频会话安全反激活）与 `ExternalMapLauncher.swift`（支持苹果地图、高德 `dev=0`、百度 `coord_type=gcj02`、腾讯 `referer`）。
+  - **Android（100% 纯 Java）**：`AndroidManifest.xml` 内置 Android 11+ `<queries>`；新增 `AndroidNavTtsHandler.java`（异步 `onInit` 单槽待播队列、API 21–35 双分支音频焦点、`speak() != SUCCESS` 同步释焦与 `15s` 超时看门狗）与 `ExternalMapLauncher.java`（高德/百度/腾讯/`geo:` 兜底）。
+- **测试门禁**：新增 `test/navigation/` 下 18 个单元测试与 Widget 测试（含 9 条离线确定性轨迹回放、60 帧零重建校验、全局单调水位防 ABA、自定义折线 ID 重算保持与 P2 通道契约），全仓 48/48 测试通过且 `flutter analyze` 零警告。
+
+## [0.3.1] - 2026-12-14
+
+### Fixed
+- 修复 iOS `AppleMapPlatformView` 初始化阶段需先绑定 `mountedContext` 与 `MKMapView.delegate` 再应用初始覆盖物与标点的问题。
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

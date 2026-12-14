@@ -22,7 +22,8 @@ let package = Package(
                 .product(name: "FlutterFramework", package: "FlutterFramework")
             ],
             linkerSettings: [
-                .linkedFramework("MapKit")
+                .linkedFramework("MapKit"),
+                .linkedFramework("AVFoundation")
             ]
         )
     ]

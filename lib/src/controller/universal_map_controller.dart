@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 
 import '../types/map_capabilities.dart';
 import '../types/map_types.dart';
+import '../types/navigation_render_types.dart';
 import '../utils/map_camera_framing_solver.dart';
 import '../utils/map_viewport_bounds.dart';
 import 'map_controller_backend.dart';
@@ -16,13 +17,25 @@ import 'map_controller_backend.dart';
 /// 2. 解决原生 `PlatformView` 异步创建竞态：在底层后端尚未 `attachBackend` 前，
 ///    将最新的相机控制指令暂存在单槽缓冲队列中，待原生通道就绪瞬间自动重放，
 ///    确保首帧 `addPostFrameCallback` 中的 `moveCamera` / `fitBounds` 绝不静默丢失。
-class UniversalMapController {
+/// 3. 直接实现 [NavMapRenderer] 高频导航原子渲染契约，使用进程级 `static` 单调递增水位，
+///    与常规 `_pendingCameraCommand` 物理隔离。
+class UniversalMapController implements NavMapRenderer {
+  /// 进程级全局单调递增序列（兼容偏航重算及 `didUpdateWidget` 控制器热替换，永不回退）。
+  static int _nextGlobalFrameSeq = 0;
+  static int _nextGlobalFollowToken = 0;
+
   MapControllerBackend? _backend;
   bool _isDisposed = false;
 
-  /// 仅保留最新一条未执行的相机指令（避免首帧连续触发堆积旧位移）。
+  /// 仅保留最新一条未执行的常规相机指令（避免首帧连续触发堆积旧位移）。
   Future<void> Function(MapControllerBackend backend)? _pendingCameraCommand;
   Completer<void>? _pendingCommandCompleter;
+
+  /// 与 `_pendingCameraCommand` 物理隔离的未挂载态最新导航帧快照。
+  NavigationFrameUpdate? _pendingNavigationFrame;
+
+  final StreamController<int> _takeoverController =
+      StreamController<int>.broadcast();
 
   /// 控制器是否已绑定到底层活跃引擎。
   bool get isAttached => _backend != null && !_isDisposed;
@@ -31,13 +44,35 @@ class UniversalMapController {
   MapCapabilities get capabilities =>
       _backend?.capabilities ?? MapCapabilities.tileEngine();
 
+  @override
+  Stream<int> get onUserCameraTakeover => _takeoverController.stream;
+
+  @override
+  int nextNavigationFrameSeq() => ++_nextGlobalFrameSeq;
+
+  @override
+  int nextNavigationFollowToken() => ++_nextGlobalFollowToken;
+
+  void _emitTakeover(int releasedFollowToken) {
+    if (!_isDisposed && !_takeoverController.isClosed) {
+      _takeoverController.add(releasedFollowToken);
+    }
+  }
+
   /// 由适配器在视图初始化/PlatformView 就绪后挂载后端。
   void attachBackend(MapControllerBackend backend) {
     if (_isDisposed) {
       backend.dispose();
       return;
     }
+    final prevBackend = _backend;
+    if (prevBackend is NavigationControllerBackend) {
+      prevBackend.bindUserCameraTakeoverCallback(null);
+    }
     _backend = backend;
+    if (backend is NavigationControllerBackend) {
+      backend.bindUserCameraTakeoverCallback(_emitTakeover);
+    }
 
     final pending = _pendingCameraCommand;
     final completer = _pendingCommandCompleter;
@@ -60,13 +95,58 @@ class UniversalMapController {
         ),
       );
     }
+
+    final pendingNav = _pendingNavigationFrame;
+    _pendingNavigationFrame = null;
+    if (pendingNav != null && backend is NavigationControllerBackend) {
+      unawaited(backend.syncNavigationFrame(pendingNav.asImmediate()));
+    }
   }
 
   /// 适配器销毁时解绑自身（防止卸载旧视图误解绑新视图后端）。
   void detachBackend(MapControllerBackend backend) {
     if (identical(_backend, backend)) {
+      if (backend is NavigationControllerBackend) {
+        backend.bindUserCameraTakeoverCallback(null);
+      }
       _backend = null;
     }
+  }
+
+  @override
+  Future<void> syncNavigationFrame(NavigationFrameUpdate frame) {
+    if (_isDisposed) return Future<void>.value();
+    final backend = _backend;
+    if (backend != null) {
+      if (backend is NavigationControllerBackend) {
+        return backend.syncNavigationFrame(frame);
+      }
+      return Future<void>.value();
+    }
+    final existing = _pendingNavigationFrame;
+    if (existing == null || frame.frameSeq > existing.frameSeq) {
+      _pendingNavigationFrame = frame;
+    }
+    return Future<void>.value();
+  }
+
+  @override
+  Future<void> clearNavigationSession({
+    String? polylineId,
+    bool resetPitchToZero = true,
+  }) {
+    if (_isDisposed) return Future<void>.value();
+    final clearSeq = nextNavigationFrameSeq();
+    _pendingNavigationFrame = null;
+    final backend = _backend;
+    if (backend is NavigationControllerBackend) {
+      return backend.clearNavigationSession(
+        clearSeq: clearSeq,
+        polylineId: polylineId,
+        resetPitchToZero: resetPitchToZero,
+      );
+    }
+    return Future<void>.value();
   }
 
   /// 移动地图至目标 WGS-84 坐标，并按上下遮挡高度将目标视觉居中到可视区域正中。
@@ -280,10 +360,16 @@ class UniversalMapController {
     final completer = _pendingCommandCompleter;
     _pendingCameraCommand = null;
     _pendingCommandCompleter = null;
+    _pendingNavigationFrame = null;
     if (completer != null && !completer.isCompleted) {
       completer.complete();
     }
-    _backend?.dispose();
+    final backend = _backend;
+    if (backend is NavigationControllerBackend) {
+      backend.bindUserCameraTakeoverCallback(null);
+    }
+    backend?.dispose();
     _backend = null;
+    unawaited(_takeoverController.close());
   }
 }

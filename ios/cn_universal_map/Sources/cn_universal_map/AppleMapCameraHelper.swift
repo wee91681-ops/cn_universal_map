@@ -277,6 +277,108 @@ enum AppleMapCameraHelper {
         return clampedPoint.coordinate
     }
 
+    /// 计算 3D/2D 导航跟车目标 `MKMapCamera`（与 2D `moveCamera` 分轨，从零按纬度计算 `fromDistance`）。
+    ///
+    /// - `MKMapCamera(lookingAtCenter:)` 天然对齐扣除 `mapView.layoutMargins` 后的 `insetBounds` 中心；
+    /// - 仅对超出 `layoutMargins.bottom` 的残余底遮挡 `residualBottom` 与顶部 `topObstructionPx` 做净舞台修正，杜绝双重上移。
+    static func computeNavigationCamera(
+        on mapView: MKMapView,
+        target: CLLocationCoordinate2D,
+        zoom: Double,
+        bearing: Double,
+        tilt: Double,
+        lookAheadScreenRatio: Double,
+        lookAheadMetersOverride: Double?,
+        topObstructionPx: Double,
+        bottomObstructionPx: Double
+    ) -> MKMapCamera {
+        let clampedZoom = clampZoom(zoom)
+        let normalizedHeading = ((bearing.truncatingRemainder(dividingBy: 360.0)) + 360.0)
+            .truncatingRemainder(dividingBy: 360.0)
+        let clampedPitch = CGFloat(min(max(tilt.isFinite ? tilt : 0.0, 0.0), 70.0))
+
+        let insetBounds = effectiveMarginInsetBounds(for: mapView)
+        let insetHeight = max(Double(insetBounds.height), 120.0)
+        let mapPointsPerPt = MKMapSize.world.width / (tileSizePt * pow(2.0, clampedZoom))
+        let pointsPerMeter = max(MKMapPointsPerMeterAtLatitude(target.latitude), 1e-6)
+        let metersPerPt = mapPointsPerPt / pointsPerMeter
+        let visibleHeightMeters = insetHeight * metersPerPt
+        let fromDistance = max(visibleHeightMeters / (2.0 * defaultFovHalfTan), 50.0)
+
+        let residualBottom = max(0.0, bottomObstructionPx - Double(mapView.layoutMargins.bottom))
+        let effectiveHeight = max(120.0, insetHeight - topObstructionPx - residualBottom)
+
+        let lookAheadPt: Double
+        if let overrideMeters = lookAheadMetersOverride, overrideMeters.isFinite {
+            lookAheadPt = overrideMeters / max(metersPerPt, 1e-6)
+        } else {
+            lookAheadPt = effectiveHeight * lookAheadScreenRatio
+        }
+
+        let verticalShiftPt = (residualBottom - topObstructionPx) * 0.5
+        let forwardShiftPt = lookAheadPt - verticalShiftPt
+
+        let basePoint = MKMapPoint(target)
+        let focalCoord: CLLocationCoordinate2D
+        if abs(forwardShiftPt) > 0.25 {
+            let rad = normalizedHeading * .pi / 180.0
+            let shiftedX = basePoint.x + forwardShiftPt * sin(rad) * mapPointsPerPt
+            let shiftedY = basePoint.y - forwardShiftPt * cos(rad) * mapPointsPerPt
+            let clampedPoint = MKMapPoint(
+                x: min(max(shiftedX, 0.0), MKMapSize.world.width),
+                y: min(max(shiftedY, 0.0), MKMapSize.world.height)
+            )
+            focalCoord = clampedPoint.coordinate
+        } else {
+            focalCoord = target
+        }
+
+        return MKMapCamera(
+            lookingAtCenter: focalCoord,
+            fromDistance: fromDistance,
+            pitch: clampedPitch,
+            heading: normalizedHeading
+        )
+    }
+
+    /// 在修改 `layoutMargins` 或视口尺寸期间原样保留 3D 相机的 `pitch`、`centerCoordinateDistance` 与 `heading`，
+    /// 仅补偿新旧 `insetBounds` 中心点在地平面上的焦点偏移，杜绝 3D 俯仰角被拍扁回 2D。
+    static func preserve3DCameraAcrossLayoutChange(
+        on mapView: MKMapView,
+        applyLayoutChange: () -> Void
+    ) {
+        guard mapView.bounds.width > 1.0,
+              mapView.bounds.height > 1.0,
+              let savedCam = mapView.camera.copy() as? MKMapCamera else {
+            applyLayoutChange()
+            return
+        }
+        let oldInset = effectiveMarginInsetBounds(for: mapView)
+        applyLayoutChange()
+        let newInset = effectiveMarginInsetBounds(for: mapView)
+
+        let dxPt = Double(newInset.midX - oldInset.midX)
+        let dyPt = Double(newInset.midY - oldInset.midY)
+        if abs(dxPt) > 0.25 || abs(dyPt) > 0.25 {
+            let visibleHeightMeters = max(savedCam.centerCoordinateDistance * 2.0 * defaultFovHalfTan, 10.0)
+            let metersPerPt = visibleHeightMeters / max(Double(oldInset.height), 120.0)
+            let pointsPerMeter = max(MKMapPointsPerMeterAtLatitude(savedCam.centerCoordinate.latitude), 1e-6)
+            let mapPointsPerPt = metersPerPt * pointsPerMeter
+            let rad = savedCam.heading * .pi / 180.0
+            let cosH = cos(rad)
+            let sinH = sin(rad)
+            let offsetMapX = (dxPt * cosH - dyPt * sinH) * mapPointsPerPt
+            let offsetMapY = (dxPt * sinH + dyPt * cosH) * mapPointsPerPt
+            let basePt = MKMapPoint(savedCam.centerCoordinate)
+            let nextPt = MKMapPoint(
+                x: min(max(basePt.x + offsetMapX, 0.0), MKMapSize.world.width),
+                y: min(max(basePt.y + offsetMapY, 0.0), MKMapSize.world.height)
+            )
+            savedCam.centerCoordinate = nextPt.coordinate
+        }
+        mapView.setCamera(savedCam, animated: false)
+    }
+
     private static func clampZoom(_ zoom: Double) -> Double {
         guard zoom.isFinite else { return 15.0 }
         return min(max(zoom, minZoom), maxZoomLimit)

@@ -12,6 +12,8 @@ class MapCapabilities {
   final bool supportsNativeClustering;
   final bool supportsSatellite;
   final bool supportsNativeUserLocationHeading;
+  final bool supports3DPitch;
+  final bool supportsNavigationPuck;
 
   const MapCapabilities({
     required this.engineName,
@@ -20,6 +22,8 @@ class MapCapabilities {
     required this.supportsNativeClustering,
     required this.supportsSatellite,
     required this.supportsNativeUserLocationHeading,
+    this.supports3DPitch = false,
+    this.supportsNavigationPuck = true,
   });
 
   /// iOS Apple MapKit 矢量引擎能力集合。
@@ -30,6 +34,8 @@ class MapCapabilities {
     supportsNativeClustering: true,
     supportsSatellite: true,
     supportsNativeUserLocationHeading: true,
+    supports3DPitch: true,
+    supportsNavigationPuck: true,
   );
 
   /// 通用 `flutter_map` 瓦片引擎能力集合。
@@ -41,6 +47,8 @@ class MapCapabilities {
       supportsNativeClustering: false,
       supportsSatellite: supportsSatellite,
       supportsNativeUserLocationHeading: false,
+      supports3DPitch: false,
+      supportsNavigationPuck: true,
     );
   }
 
@@ -54,7 +62,9 @@ class MapCapabilities {
         other.supportsNativeClustering == supportsNativeClustering &&
         other.supportsSatellite == supportsSatellite &&
         other.supportsNativeUserLocationHeading ==
-            supportsNativeUserLocationHeading;
+            supportsNativeUserLocationHeading &&
+        other.supports3DPitch == supports3DPitch &&
+        other.supportsNavigationPuck == supportsNavigationPuck;
   }
 
   @override
@@ -65,9 +75,11 @@ class MapCapabilities {
         supportsNativeClustering,
         supportsSatellite,
         supportsNativeUserLocationHeading,
+        supports3DPitch,
+        supportsNavigationPuck,
       );
 
   @override
   String toString() =>
-      'MapCapabilities(engine=$engineName, traffic=$supportsTraffic, satellite=$supportsSatellite, heading=$supportsNativeUserLocationHeading)';
+      'MapCapabilities(engine=$engineName, traffic=$supportsTraffic, satellite=$supportsSatellite, heading=$supportsNativeUserLocationHeading, pitch3D=$supports3DPitch, navPuck=$supportsNavigationPuck)';
 }

@@ -1,10 +1,11 @@
 # `cn_universal_map` 使用文档
 
-`cn_universal_map` 是面向国内业务场景的跨端统一地图 Flutter 插件（当前版本：`v0.3.0`）：
+`cn_universal_map` 是面向国内业务场景的跨端统一地图与 App 内导航 Flutter 插件（当前版本：`v0.6.0`）：
 
 - **iOS 端**：内置原生 Apple `MapKit`（`MKMapView`），中国内地免费使用高德矢量底图，支持 120Hz ProMotion、App 内深浅色热同步、原生朝向蓝点、原生聚合展开与 `onClusterTap`、实时路况，并提供 SwiftPM + CocoaPods 双轨打包；`v0.2.0+` 起支持延迟至真实非零尺寸挂载、RPC Ready 握手、冷启动相机防回弹守卫及 `layoutMargins` 与相机解耦。
-- **Android / 降级 / 测试端**：基于 `flutter_map` v8+ 多源离线瓦片，支持整层深色滤镜、48dp 屏幕步长导航方向箭头、内置脉冲蓝点、`TileSourceConfig` 响应式热更新与 **260ms 可手势打断平滑相机过渡动画**；同时预留隐私合规门面与 Android 插件壳，便于后续零侵入切换商业矢量引擎。
+- **Android / 降级 / 测试端**：基于 `flutter_map` v8+ 多源离线瓦片（支持 `maxNativeZoom` 高倍拉伸防破图），支持整层深色滤镜、48dp 屏幕步长导航方向箭头、内置脉冲蓝点、`TileSourceConfig` 响应式热更新与 **260ms 可手势打断平滑相机过渡动画**；Android 原生壳坚持 100% 纯 Java 零 Kotlin 依赖，兼容 AGP 8/9。
 - **跨端智能相机构图与可视边界（v0.3.0）**：内置纯数学 Web Mercator 感知型构图求解器 `MapCameraFramingSolver`、`controller.frameScene(...)` 与 `controller.resolveViewportBounds(...)`，自动耦合标点像素包络、折线弧长质心、上下抽屉遮挡与局部悬浮控件障碍框，双端构图 100% 一致。
+- **App 内逐转向导航、原生语音与外部地图兜底（v0.6.0）**：独立出口 `package:cn_universal_map/navigation.dart` 提供零后端锁定的纯函数多途经点导航内核（`NavEngine` / `NavSessionController` / `ValhallaRouteParser`）、零重建单通道原子帧跟车（iOS 60fps `CADisplayLink` 3D 跟车 + 双段无闪烁折线；Android `Curves.linear` + 自定义视口裁剪双段折线）、VoIP 共存与防焦点死锁的原生 TTS（`NavTtsService`）及国内外免偏移外部地图一键跳转（`ExternalMapLauncher`）。
 - **统一 WGS-84 契约**：所有对外入参/出参经纬度严格为 **WGS-84**，插件内部按 GCJ-02 偏移区（中国内地及海南岛）精细边界多边形自动透明纠偏，业务层零感知且绝不误伤港澳台及日韩东南亚等非偏移区。
 
 > 完整版本变更记录请参阅 [CHANGELOG.md](./CHANGELOG.md)。
@@ -36,7 +37,7 @@ dependencies:
   cn_universal_map:
     git:
       url: https://github.com/wee91681-ops/cn_universal_map.git
-      ref: v0.3.0
+      ref: v0.6.0
 ```
 
 ### iOS 端原生配置（宿主）
@@ -45,8 +46,18 @@ dependencies:
    <key>NSLocationWhenInUseUsageDescription</key>
    <string>用于展示您的当前位置及周边服务距离</string>
    ```
-2. **宿主 `AppDelegate` 零改动**：插件遵循标准 `FlutterPlugin` 自动注册机制，无需手动修改 `AppDelegate.swift`。
-3. **多 Target 隔离**：若宿主包含 Widget / NotificationService 等 App Extension，请确保 `FlutterGeneratedPluginSwiftPackage` 仅链接到主 Target `Runner`。
+2. **外部导航地图检测（如使用 `ExternalMapLauncher`）**：请在宿主 `ios/Runner/Info.plist` 中声明：
+   ```xml
+   <key>LSApplicationQueriesSchemes</key>
+   <array>
+     <string>iosamap</string>
+     <string>baidumap</string>
+     <string>qqmap</string>
+   </array>
+   ```
+   > Android 端插件已在 `android/src/main/AndroidManifest.xml` 内置 `<queries>` 声明（覆盖高德、百度、腾讯及 `geo:` Intent），由 Gradle Manifest Merger 自动合并，宿主无需额外配置。
+3. **宿主 `AppDelegate` 零改动**：插件遵循标准 `FlutterPlugin` 自动注册机制，无需手动修改 `AppDelegate.swift`。
+4. **多 Target 隔离**：若宿主包含 Widget / NotificationService 等 App Extension，请确保 `FlutterGeneratedPluginSwiftPackage` 仅链接到主 Target `Runner`。
 
 ---
 
@@ -418,9 +429,64 @@ Row(
 | `resolveViewportBounds({viewportSize, fallbackCenter, fallbackZoom, bufferRatio})` | 读取当前屏幕 WGS-84 可视边界（优先真实角点反投，未挂载自动退回估算） |
 | `resetNorth({animated})` | 恢复 0° 正北朝向（瓦片端支持 260ms 可打断平滑过渡） |
 | `pointToLatLng(Offset localPoint)` | 将相对地图左上角的局部逻辑坐标（dp/pt）转为 WGS-84 |
-| `capabilities` | 只读 `MapCapabilities` 能力快照 |
+| `nextNavigationFrameSeq()` / `nextNavigationFollowToken()` | 分配全局单调递增的导航原子帧序号与跟车令牌（跨重算/热替换永不回退） |
+| `syncNavigationFrame(NavigationFrameUpdate)` | 命令式单通道原子同步 3D 跟车相机、独立导航车标与双段折线进度（零业务树重建） |
+| `clearNavigationSession({polylineId, resetPitchToZero})` | 清理导航态、隐藏车标并复位折线与 3D 俯仰角 |
+| `onUserCameraTakeover` | 原生/瓦片用户手势接管事件流（发射被中断的 `releasedFollowToken`） |
+| `capabilities` | 只读 `MapCapabilities` 能力快照（含 `supports3DPitch`、`supportsNavigationPuck`） |
 | `isAttached` | 是否已绑定活跃底层引擎 |
 | `dispose()` | 释放控制器及关联资源 |
+
+---
+
+## 5.1 App 内逐转向导航、原生语音与外部地图兜底（`v0.6.0`）
+
+导航内核通过独立库出口 `package:cn_universal_map/navigation.dart` 提供，**零算路后端锁定**：
+
+```dart
+import 'package:cn_universal_map/cn_universal_map.dart';
+import 'package:cn_universal_map/navigation.dart';
+
+// 1. 解析任意算路源（内置 ValhallaRouteParser 支持 multi-leg，或 SimplePolylineRouteParser 兜底）
+final route = const ValhallaRouteParser().parse(valhallaJson);
+
+// 2. 启动导航会话（纯函数 NavEngine + 前后台自动解耦 + 防雪崩重算）
+final tts = NavTtsService();
+final session = NavSessionController(
+  initialRoute: route,
+  renderer: mapController,
+  routePolylineId: 'active_route',
+  onVoiceEvent: tts.speakEvent,
+  rerouteProvider: (req) async {
+    // req.remainingWaypoints 已自动剔除已到达途经点；req.origin 携带当前航向与车速
+    final newJson = await myRoutingApi.reroute(req);
+    return const ValhallaRouteParser().parse(newJson);
+  },
+)..start();
+
+// 3. 持续注入宿主定位流（严格 WGS-84，1Hz 零 Flutter rebuild）
+session.ingestLocation(
+  NavLocation(
+    position: LatLng(lat, lng),
+    heading: heading,
+    speedMps: speed,
+    horizontalAccuracyM: accuracy,
+    timestamp: timestamp,
+  ),
+);
+
+// 4. 复杂立交桥或用户主动切换时，一键唤起外部导航（自动按多边形转 GCJ-02 并固化各端免偏移参数）
+final launcher = ExternalMapLauncher();
+final installed = await launcher.getInstalledMaps();
+if (installed.isNotEmpty) {
+  await launcher.launchNavigation(
+    provider: installed.first,
+    destination: route.legs.last.targetWaypoint,
+    destinationName: '目的地',
+    appReferer: 'your_app_name',
+  );
+}
+```
 
 ### `MapCameraFramingSolver` 与 `MapViewportBounds`
 

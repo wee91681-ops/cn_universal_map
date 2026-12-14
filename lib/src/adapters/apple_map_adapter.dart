@@ -12,6 +12,7 @@ import '../controller/universal_map_controller.dart';
 import '../coord/coord_transform.dart';
 import '../types/map_capabilities.dart';
 import '../types/map_types.dart';
+import '../types/navigation_render_types.dart';
 import 'edge_back_gesture_recognizer.dart';
 import 'map_sdk_adapter.dart';
 
@@ -634,6 +635,12 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
           }
         }
         return null;
+      case 'event#onUserCameraTakeover':
+        final token = (args['releasedFollowToken'] as num?)?.toInt();
+        if (token != null) {
+          _backend?.notifyUserCameraTakeover(token);
+        }
+        return null;
       default:
         return null;
     }
@@ -722,14 +729,99 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
   }
 }
 
-class _AppleMapControllerBackend implements MapControllerBackend {
+class _AppleMapControllerBackend implements NavigationControllerBackend {
   final MethodChannel channel;
   bool _disposed = false;
+  void Function(int releasedFollowToken)? _takeoverCallback;
 
   _AppleMapControllerBackend({required this.channel});
 
   @override
   MapCapabilities get capabilities => MapCapabilities.appleMapKit;
+
+  void notifyUserCameraTakeover(int releasedFollowToken) {
+    if (!_disposed) {
+      _takeoverCallback?.call(releasedFollowToken);
+    }
+  }
+
+  @override
+  void bindUserCameraTakeoverCallback(
+    void Function(int releasedFollowToken)? callback,
+  ) {
+    _takeoverCallback = callback;
+  }
+
+  @override
+  Future<void> syncNavigationFrame(NavigationFrameUpdate frame) async {
+    if (_disposed) return;
+
+    Map<String, dynamic>? cameraMap;
+    final cam = frame.camera;
+    if (cam != null) {
+      final gcjTarget = CoordTransform.wgs84ToGcj02(cam.target);
+      cameraMap = <String, dynamic>{
+        'lat': gcjTarget.latitude,
+        'lng': gcjTarget.longitude,
+        'zoom': cam.zoom,
+        'bearing': cam.bearing,
+        'tilt': cam.tilt,
+        'lookAheadScreenRatio': cam.lookAheadScreenRatio,
+        'lookAheadMetersOverride': ?cam.lookAheadMetersOverride,
+        'topObstructionPx': cam.topObstructionPx,
+        'bottomObstructionPx': cam.bottomObstructionPx,
+        'durationMs': cam.duration.inMilliseconds,
+      };
+    }
+
+    Map<String, dynamic>? puckMap;
+    final puck = frame.puck;
+    if (puck != null) {
+      final gcjPos = CoordTransform.wgs84ToGcj02(puck.position);
+      puckMap = <String, dynamic>{
+        'lat': gcjPos.latitude,
+        'lng': gcjPos.longitude,
+        'heading': puck.heading,
+        'visible': puck.visible,
+        'durationMs': puck.duration.inMilliseconds,
+      };
+    }
+
+    Map<String, dynamic>? progressMap;
+    final prog = frame.polylineProgress;
+    if (prog != null) {
+      final gcjSplit = CoordTransform.wgs84ToGcj02(prog.splitPoint);
+      progressMap = <String, dynamic>{
+        'polylineId': prog.polylineId,
+        'passedSegmentIndex': prog.passedSegmentIndex,
+        'splitLat': gcjSplit.latitude,
+        'splitLng': gcjSplit.longitude,
+        'passedColor': prog.passedColor.toARGB32(),
+      };
+    }
+
+    await channel.invokeMethod<void>('navigation#syncFrame', <String, dynamic>{
+      'frameSeq': frame.frameSeq,
+      'followToken': frame.followToken,
+      'camera': ?cameraMap,
+      'puck': ?puckMap,
+      'polylineProgress': ?progressMap,
+    });
+  }
+
+  @override
+  Future<void> clearNavigationSession({
+    required int clearSeq,
+    String? polylineId,
+    bool resetPitchToZero = true,
+  }) async {
+    if (_disposed) return;
+    await channel.invokeMethod<void>('navigation#clear', <String, dynamic>{
+      'clearSeq': clearSeq,
+      'polylineId': ?polylineId,
+      'resetPitchToZero': resetPitchToZero,
+    });
+  }
 
   @override
   Future<void> moveCamera({
@@ -806,6 +898,7 @@ class _AppleMapControllerBackend implements MapControllerBackend {
   @override
   void dispose() {
     _disposed = true;
+    _takeoverCallback = null;
   }
 }
 

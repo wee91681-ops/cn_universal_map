@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_map/flutter_map.dart' as fmap;
 import 'package:latlong2/latlong.dart' as ll;
@@ -12,6 +13,7 @@ import '../controller/universal_map_controller.dart';
 import '../coord/coord_transform.dart';
 import '../types/map_capabilities.dart';
 import '../types/map_types.dart';
+import '../types/navigation_render_types.dart';
 import 'cached_tile_provider.dart';
 import 'map_sdk_adapter.dart';
 
@@ -73,6 +75,7 @@ class TileMapAdapter extends MapSDKAdapter {
       myLocationEnabled: myLocationEnabled,
       myLocationOverride: myLocationOverride,
       mapStyle: mapStyle,
+      attributionBottomInset: attributionBottomInset,
       controller: controller,
       isDark: isDark,
     );
@@ -93,6 +96,7 @@ class _TileMapWidget extends StatefulWidget {
   final bool myLocationEnabled;
   final LatLng? myLocationOverride;
   final MapStyle mapStyle;
+  final double attributionBottomInset;
   final UniversalMapController? controller;
   final bool isDark;
 
@@ -110,6 +114,7 @@ class _TileMapWidget extends StatefulWidget {
     required this.myLocationEnabled,
     required this.myLocationOverride,
     required this.mapStyle,
+    required this.attributionBottomInset,
     required this.controller,
     required this.isDark,
   });
@@ -119,7 +124,7 @@ class _TileMapWidget extends StatefulWidget {
 }
 
 class _TileMapWidgetState extends State<_TileMapWidget>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   /// 深色底图冷石板色相保持矩阵：保留水系蓝与绿地绿，降低高亮刺眼感。
   static const ColorFilter _darkBaseTileFilter = ColorFilter.matrix(<double>[
     0.24, -0.92, -0.10, 0, 224.0,
@@ -149,6 +154,20 @@ class _TileMapWidgetState extends State<_TileMapWidget>
   late final AnimationController _cameraAnimController;
   _TileCameraTween? _activeCameraTween;
 
+  // 高频导航原子渲染水位（单调递增，永不归零防 ABA 在途残帧复活）
+  int _lastAppliedNavFrameSeq = 0;
+  int _releasedFollowToken = 0;
+  int? _activeNavFollowToken;
+
+  late final AnimationController _puckAnimController;
+  _NavPuckTween? _activePuckTween;
+  final ValueNotifier<_RenderedNavPuck?> _navPuckNotifier =
+      ValueNotifier<_RenderedNavPuck?>(null);
+  final ValueNotifier<_RenderedPolylineProgress?> _navProgressNotifier =
+      ValueNotifier<_RenderedPolylineProgress?>(null);
+  final ValueNotifier<String?> _activeNavPolylineIdNotifier =
+      ValueNotifier<String?>(null);
+
   @override
   void initState() {
     super.initState();
@@ -158,6 +177,12 @@ class _TileMapWidgetState extends State<_TileMapWidget>
     )
       ..addListener(_onCameraAnimationTick)
       ..addStatusListener(_onCameraAnimationStatus);
+    _puckAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 850),
+    )
+      ..addListener(_onPuckAnimationTick)
+      ..addStatusListener(_onPuckAnimationStatus);
     _mapController = fmap.MapController();
     _backend = _TileMapControllerBackend(
       mapController: _mapController,
@@ -166,6 +191,9 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       onProgrammaticMoveEnd: _emitProgrammaticCameraMoveEnd,
       onStartSmoothMove: _startSmoothCameraTransition,
       onCancelSmoothMove: _cancelActiveCameraAnimation,
+      onExitNavigationFollow: _exitNavigationFollowFor2DCommand,
+      onSyncNavigationFrame: _handleSyncNavigationFrame,
+      onClearNavigationSession: _handleClearNavigationSession,
     );
     _baseLayerProviderSignature = _computeBaseSignature(
       widget.tileSourceConfig,
@@ -201,16 +229,67 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       oldWidget.controller?.detachBackend(_backend);
       widget.controller?.attachBackend(_backend);
     }
+    _resetNavProgressIfActivePolylineReplaced(oldWidget.polylines);
+  }
+
+  /// 当偏航重算替换同 ID 折线或移除折线时，自动清空旧进度快照，杜绝跨路线误用旧 `passedSegmentIndex`。
+  void _resetNavProgressIfActivePolylineReplaced(
+    Set<MapPolyline> oldPolylines,
+  ) {
+    final activeId = _activeNavPolylineIdNotifier.value;
+    if (activeId == null) return;
+
+    MapPolyline? nextPoly;
+    for (final p in widget.polylines) {
+      if (p.id == activeId) {
+        nextPoly = p;
+        break;
+      }
+    }
+    if (nextPoly == null || nextPoly.points.length < 2) {
+      _navProgressNotifier.value = null;
+      _activeNavPolylineIdNotifier.value = null;
+      return;
+    }
+
+    MapPolyline? prevPoly;
+    for (final p in oldPolylines) {
+      if (p.id == activeId) {
+        prevPoly = p;
+        break;
+      }
+    }
+    if (prevPoly != null && !_hasSamePolylinePoints(prevPoly, nextPoly)) {
+      _navProgressNotifier.value = null;
+      _activeNavPolylineIdNotifier.value = null;
+    }
+  }
+
+  static bool _hasSamePolylinePoints(MapPolyline a, MapPolyline b) {
+    if (identical(a.points, b.points)) return true;
+    if (a.points.length != b.points.length) return false;
+    if (a.points.isEmpty) return true;
+    if (a.points.first != b.points.first ||
+        a.points.last != b.points.last ||
+        a.points[a.points.length >> 1] != b.points[b.points.length >> 1]) {
+      return false;
+    }
+    return listEquals(a.points, b.points);
   }
 
   @override
   void dispose() {
     // 必须先停止活跃动画并清空上下文，再销毁 Ticker，杜绝 active Ticker 断言异常与销毁后假停稳回调
     _cancelActiveCameraAnimation();
+    _cancelActivePuckAnimation();
     _cameraAnimController.dispose();
+    _puckAnimController.dispose();
     _eventSub?.cancel();
     widget.controller?.detachBackend(_backend);
     _backend.dispose();
+    _navPuckNotifier.dispose();
+    _navProgressNotifier.dispose();
+    _activeNavPolylineIdNotifier.dispose();
     super.dispose();
   }
 
@@ -222,12 +301,202 @@ class _TileMapWidgetState extends State<_TileMapWidget>
     }
   }
 
+  void _cancelActivePuckAnimation() {
+    _activePuckTween = null;
+    if (_puckAnimController.isAnimating) {
+      _puckAnimController.stop();
+    }
+  }
+
+  void _exitNavigationFollowFor2DCommand() {
+    final activeToken = _activeNavFollowToken;
+    if (activeToken != null) {
+      _releasedFollowToken = math.max(_releasedFollowToken, activeToken);
+      _activeNavFollowToken = null;
+    }
+  }
+
+  void _handleSyncNavigationFrame(NavigationFrameUpdate frame) {
+    if (!mounted) return;
+    if (frame.frameSeq <= _lastAppliedNavFrameSeq) {
+      return;
+    }
+    _lastAppliedNavFrameSeq = frame.frameSeq;
+
+    final prog = frame.polylineProgress;
+    if (prog != null) {
+      _navProgressNotifier.value = _RenderedPolylineProgress(
+        polylineId: prog.polylineId,
+        passedSegmentIndex: prog.passedSegmentIndex,
+        displaySplitPoint: _toDisplay(prog.splitPoint),
+        passedColor: prog.passedColor,
+      );
+      if (_activeNavPolylineIdNotifier.value != prog.polylineId) {
+        _activeNavPolylineIdNotifier.value = prog.polylineId;
+      }
+    }
+
+    final puck = frame.puck;
+    if (puck != null) {
+      _updateNavigationPuck(puck);
+    }
+
+    final cam = frame.camera;
+    if (cam != null && frame.followToken > _releasedFollowToken) {
+      _activeNavFollowToken = frame.followToken;
+      _applyNavigationFollowCamera(cam);
+    }
+  }
+
+  void _handleClearNavigationSession({
+    required int clearSeq,
+    String? polylineId,
+  }) {
+    _lastAppliedNavFrameSeq = math.max(_lastAppliedNavFrameSeq, clearSeq);
+    final activeToken = _activeNavFollowToken;
+    if (activeToken != null) {
+      _releasedFollowToken = math.max(_releasedFollowToken, activeToken);
+      _activeNavFollowToken = null;
+    }
+    _cancelActiveCameraAnimation();
+    _cancelActivePuckAnimation();
+    _navPuckNotifier.value = null;
+
+    if (polylineId == null ||
+        _navProgressNotifier.value?.polylineId == polylineId) {
+      _navProgressNotifier.value = null;
+      _activeNavPolylineIdNotifier.value = null;
+    }
+  }
+
+  void _updateNavigationPuck(NavigationPuckState puck) {
+    if (!puck.visible) {
+      _cancelActivePuckAnimation();
+      _navPuckNotifier.value = null;
+      return;
+    }
+    final targetDisplay = _toDisplay(puck.position);
+    final current = _navPuckNotifier.value;
+    if (current == null || puck.duration <= Duration.zero) {
+      _cancelActivePuckAnimation();
+      _navPuckNotifier.value = _RenderedNavPuck(
+        displayPosition: targetDisplay,
+        heading: puck.heading,
+      );
+      return;
+    }
+
+    _cancelActivePuckAnimation();
+    final deltaHeading = _shortestAngleDelta(current.heading, puck.heading);
+    _activePuckTween = _NavPuckTween(
+      startLat: current.displayPosition.latitude,
+      startLng: current.displayPosition.longitude,
+      endLat: targetDisplay.latitude,
+      endLng: targetDisplay.longitude,
+      startHeading: current.heading,
+      headingDelta: deltaHeading,
+      endHeading: puck.heading,
+    );
+    _puckAnimController.duration = puck.duration;
+    _puckAnimController.forward(from: 0.0);
+  }
+
+  void _onPuckAnimationTick() {
+    final tween = _activePuckTween;
+    if (tween == null || !mounted) return;
+    final t = _puckAnimController.value;
+    _navPuckNotifier.value = _RenderedNavPuck(
+      displayPosition: ll.LatLng(
+        tween.startLat + (tween.endLat - tween.startLat) * t,
+        tween.startLng + (tween.endLng - tween.startLng) * t,
+      ),
+      heading: (tween.startHeading + tween.headingDelta * t) % 360.0,
+    );
+  }
+
+  void _onPuckAnimationStatus(AnimationStatus status) {
+    if (status != AnimationStatus.completed) return;
+    final tween = _activePuckTween;
+    if (tween == null || !mounted) return;
+    _activePuckTween = null;
+    _navPuckNotifier.value = _RenderedNavPuck(
+      displayPosition: ll.LatLng(tween.endLat, tween.endLng),
+      heading: tween.endHeading,
+    );
+  }
+
+  void _applyNavigationFollowCamera(NavigationCameraTarget cam) {
+    final displayPuck = _toDisplay(cam.target);
+    final targetZoom = cam.zoom;
+    final targetRotation = -cam.bearing;
+    var cameraCenter = displayPuck;
+
+    try {
+      final currentCam = _mapController.camera;
+      final crs = currentCam.crs;
+      final viewportHeight = currentCam.nonRotatedSize.height > 0
+          ? currentCam.nonRotatedSize.height
+          : 640.0;
+      final effectiveBottom = math.max(
+        cam.bottomObstructionPx,
+        widget.attributionBottomInset,
+      );
+      final effectiveHeight = math.max(
+        120.0,
+        viewportHeight - cam.topObstructionPx - effectiveBottom,
+      );
+
+      final double lookAheadPx;
+      if (cam.lookAheadMetersOverride != null) {
+        final latRad = displayPuck.latitude * math.pi / 180.0;
+        final metersPerPx = math.max(
+          1e-4,
+          (156543.03392 * math.cos(latRad)) /
+              math.pow(2.0, targetZoom).toDouble(),
+        );
+        lookAheadPx = cam.lookAheadMetersOverride! / metersPerPx;
+      } else {
+        lookAheadPx = effectiveHeight * cam.lookAheadScreenRatio;
+      }
+
+      final verticalShiftPx = (effectiveBottom - cam.topObstructionPx) * 0.5;
+      final forwardShiftPx = lookAheadPx - verticalShiftPx;
+      if (forwardShiftPx.abs() > 0.5) {
+        final projected = crs.latLngToOffset(displayPuck, targetZoom);
+        final rad = cam.bearing * math.pi / 180.0;
+        final shifted = Offset(
+          projected.dx + forwardShiftPx * math.sin(rad),
+          projected.dy - forwardShiftPx * math.cos(rad),
+        );
+        cameraCenter = crs.offsetToLatLng(shifted, targetZoom);
+      }
+    } catch (_) {
+      cameraCenter = displayPuck;
+    }
+
+    _startSmoothCameraTransition(
+      targetCenter: cameraCenter,
+      targetZoom: targetZoom,
+      targetRotation: targetRotation,
+      animated: cam.duration > Duration.zero,
+      customDuration: cam.duration,
+      curve: Curves.linear,
+      isNavigationFollow: true,
+    );
+  }
+
   void _startSmoothCameraTransition({
     required ll.LatLng targetCenter,
     required double targetZoom,
     required double? targetRotation,
     required bool animated,
+    Duration customDuration = const Duration(milliseconds: 260),
+    Curve curve = Curves.easeOutCubic,
+    bool isNavigationFollow = false,
   }) {
+    if (!isNavigationFollow) {
+      _exitNavigationFollowFor2DCommand();
+    }
     _cancelActiveCameraAnimation();
     if (!mounted) return;
 
@@ -249,7 +518,9 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       } else {
         _mapController.move(targetCenter, targetZoom);
       }
-      _emitProgrammaticCameraMoveEnd();
+      if (!isNavigationFollow) {
+        _emitProgrammaticCameraMoveEnd();
+      }
       return;
     }
 
@@ -264,7 +535,7 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       effectiveEndRotation,
     );
 
-    // 原地微小变动直接一步落盘，避免空跑 260ms 动画
+    // 原地微小变动直接一步落盘，避免空跑动画
     if (approxScreenDist < 0.5 && zoomDelta < 0.002 && rotDelta.abs() < 0.05) {
       if (targetRotation != null) {
         _mapController.moveAndRotate(
@@ -275,7 +546,9 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       } else {
         _mapController.move(targetCenter, targetZoom);
       }
-      _emitProgrammaticCameraMoveEnd();
+      if (!isNavigationFollow) {
+        _emitProgrammaticCameraMoveEnd();
+      }
       return;
     }
 
@@ -290,7 +563,10 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       rotationDelta: rotDelta,
       endRotation: effectiveEndRotation,
       applyRotation: targetRotation != null || rotDelta.abs() >= 0.05,
+      curve: curve,
+      isNavigationFollow: isNavigationFollow,
     );
+    _cameraAnimController.duration = customDuration;
     _cameraAnimController.forward(from: 0.0);
   }
 
@@ -305,7 +581,7 @@ class _TileMapWidgetState extends State<_TileMapWidget>
     final tween = _activeCameraTween;
     if (tween == null || !mounted) return;
 
-    final t = Curves.easeOutCubic.transform(_cameraAnimController.value);
+    final t = tween.curve.transform(_cameraAnimController.value);
     final z = tween.startZoom + (tween.endZoom - tween.startZoom) * t;
 
     // 跨缩放平移时按屏幕尺度指数插值空间进度，消除先平移冲过头再缩放的弧线漂移
@@ -350,7 +626,9 @@ class _TileMapWidgetState extends State<_TileMapWidget>
     } else {
       _mapController.move(tween.endCenter, tween.endZoom);
     }
-    _emitProgrammaticCameraMoveEnd();
+    if (!tween.isNavigationFollow) {
+      _emitProgrammaticCameraMoveEnd();
+    }
   }
 
   String _computeBaseSignature(TileSourceConfig config, MapStyle style) {
@@ -424,8 +702,17 @@ class _TileMapWidgetState extends State<_TileMapWidget>
   void _handleMapEvent(fmap.MapEvent event) {
     final hasGesture = _isGestureSource(event.source);
     if (hasGesture) {
-      // 用户真实手势介入时立即停止编程过渡动画，且不派发被中断动画的假停稳回调
+      // 用户真实手势介入时立即停止编程过渡动画，若处于跟车态则立即释放所有权并通知宿主
       _cancelActiveCameraAnimation();
+      final activeToken = _activeNavFollowToken;
+      if (activeToken != null) {
+        _activeNavFollowToken = null;
+        _releasedFollowToken = math.max(_releasedFollowToken, activeToken);
+        _backend.notifyUserCameraTakeover(activeToken);
+      }
+    } else if (_activeNavFollowToken != null) {
+      // 导航跟车非手势态统一抑制高频 onCameraMove / onCameraMoveEnd 风暴（与 iOS 对齐）
+      return;
     }
     final pos = CameraPosition(
       target: _fromDisplay(event.camera.center),
@@ -500,6 +787,7 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       urlTemplate: activeBaseUrl,
       subdomains: config.subdomains,
       userAgentPackageName: config.userAgentPackageName,
+      maxNativeZoom: config.maxNativeZoom,
       tileProvider: _baseLayerTileProvider,
       errorTileCallback: (tile, error, stackTrace) {
         CnUniversalMap.log(
@@ -529,6 +817,7 @@ class _TileMapWidgetState extends State<_TileMapWidget>
         urlTemplate: annotationUrl,
         subdomains: config.subdomains,
         userAgentPackageName: config.userAgentPackageName,
+        maxNativeZoom: config.maxNativeZoom,
         tileProvider: annoProvider,
       );
       if (widget.isDark && !useSatellite) {
@@ -607,30 +896,61 @@ class _TileMapWidgetState extends State<_TileMapWidget>
                 .toList(growable: false),
           ),
         if (displayPolylines.isNotEmpty)
-          fmap.PolylineLayer(
-            polylines: displayPolylines
-                .map(
-                  (item) => fmap.Polyline(
-                    points: item.displayPoints,
-                    color: item.source.color,
-                    strokeWidth: item.source.width,
-                    pattern: item.source.dashPattern != null &&
-                            item.source.dashPattern!.length >= 2
-                        ? fmap.StrokePattern.dashed(
-                            segments: item.source.dashPattern!,
+          ValueListenableBuilder<String?>(
+            valueListenable: _activeNavPolylineIdNotifier,
+            builder: (context, activeNavPolyId, _) {
+              final regularPolylines = activeNavPolyId == null
+                  ? displayPolylines
+                  : displayPolylines
+                      .where((e) => e.source.id != activeNavPolyId)
+                      .toList(growable: false);
+              _DisplayPolyline? activeNavPoly;
+              if (activeNavPolyId != null) {
+                for (final item in displayPolylines) {
+                  if (item.source.id == activeNavPolyId) {
+                    activeNavPoly = item;
+                    break;
+                  }
+                }
+              }
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (regularPolylines.isNotEmpty)
+                    fmap.PolylineLayer(
+                      polylines: regularPolylines
+                          .map(
+                            (item) => fmap.Polyline(
+                              points: item.displayPoints,
+                              color: item.source.color,
+                              strokeWidth: item.source.width,
+                              pattern: item.source.dashPattern != null &&
+                                      item.source.dashPattern!.length >= 2
+                                  ? fmap.StrokePattern.dashed(
+                                      segments: item.source.dashPattern!,
+                                    )
+                                  : const fmap.StrokePattern.solid(),
+                            ),
                           )
-                        : const fmap.StrokePattern.solid(),
-                  ),
-                )
-                .toList(growable: false),
-          ),
-        if (displayPolylines.any((e) => e.source.showDirectionArrows))
-          _DirectionArrowLayer(
-            polylines: displayPolylines
-                .where((e) => e.source.showDirectionArrows)
-                .toList(growable: false),
+                          .toList(growable: false),
+                    ),
+                  if (regularPolylines.any((e) => e.source.showDirectionArrows))
+                    _DirectionArrowLayer(
+                      polylines: regularPolylines
+                          .where((e) => e.source.showDirectionArrows)
+                          .toList(growable: false),
+                    ),
+                  if (activeNavPoly != null)
+                    _NavigationPolylineLayer(
+                      polyline: activeNavPoly,
+                      progressListenable: _navProgressNotifier,
+                    ),
+                ],
+              );
+            },
           ),
         if (fmapMarkers.isNotEmpty) fmap.MarkerLayer(markers: fmapMarkers),
+        _NavigationPuckLayer(puckListenable: _navPuckNotifier),
       ],
     );
   }
@@ -848,6 +1168,8 @@ class _TileCameraTween {
   final double rotationDelta;
   final double endRotation;
   final bool applyRotation;
+  final Curve curve;
+  final bool isNavigationFollow;
 
   const _TileCameraTween({
     required this.crs,
@@ -860,7 +1182,403 @@ class _TileCameraTween {
     required this.rotationDelta,
     required this.endRotation,
     required this.applyRotation,
+    this.curve = Curves.easeOutCubic,
+    this.isNavigationFollow = false,
   });
+}
+
+class _NavPuckTween {
+  final double startLat;
+  final double startLng;
+  final double endLat;
+  final double endLng;
+  final double startHeading;
+  final double headingDelta;
+  final double endHeading;
+
+  const _NavPuckTween({
+    required this.startLat,
+    required this.startLng,
+    required this.endLat,
+    required this.endLng,
+    required this.startHeading,
+    required this.headingDelta,
+    required this.endHeading,
+  });
+}
+
+@immutable
+class _RenderedNavPuck {
+  final ll.LatLng displayPosition;
+  final double heading;
+
+  const _RenderedNavPuck({
+    required this.displayPosition,
+    required this.heading,
+  });
+}
+
+@immutable
+class _RenderedPolylineProgress {
+  final String polylineId;
+  final int passedSegmentIndex;
+  final ll.LatLng displaySplitPoint;
+  final Color passedColor;
+
+  const _RenderedPolylineProgress({
+    required this.polylineId,
+    required this.passedSegmentIndex,
+    required this.displaySplitPoint,
+    required this.passedColor,
+  });
+}
+
+/// 零 `sublist` GC 的双段导航折线与未走段方向箭头层。
+class _NavigationPolylineLayer extends StatelessWidget {
+  final _DisplayPolyline polyline;
+  final ValueListenable<_RenderedPolylineProgress?> progressListenable;
+
+  const _NavigationPolylineLayer({
+    required this.polyline,
+    required this.progressListenable,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final camera = fmap.MapCamera.of(context);
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          size: Size.infinite,
+          painter: _NavigationPolylinePainter(
+            camera: camera,
+            polyline: polyline,
+            progressListenable: progressListenable,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NavigationPolylinePainter extends CustomPainter {
+  static const double _stepPx = 48.0;
+  static const double _arrowHalfSize = 4.5;
+
+  final fmap.MapCamera camera;
+  final _DisplayPolyline polyline;
+  final ValueListenable<_RenderedPolylineProgress?> progressListenable;
+
+  _NavigationPolylinePainter({
+    required this.camera,
+    required this.polyline,
+    required this.progressListenable,
+  }) : super(repaint: progressListenable);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final pts = polyline.displayPoints;
+    if (pts.length < 2) return;
+
+    final progress = progressListenable.value;
+    final source = polyline.source;
+    final strokeWidth = source.width;
+    final visibleRect = Offset.zero & size;
+    final clipRect = visibleRect.inflate(math.max(24.0, strokeWidth * 2.0));
+
+    final remainingPaint = Paint()
+      ..color = source.color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true;
+
+    if (progress == null || progress.polylineId != source.id) {
+      final fullPath = Path();
+      final arrowPath = Path();
+      var inSubpath = false;
+      var carryDistance = _stepPx * 0.5;
+      var prev = camera.latLngToScreenOffset(pts.first);
+      for (var i = 1; i < pts.length; i++) {
+        final curr = camera.latLngToScreenOffset(pts[i]);
+        inSubpath = _appendClippedSegmentAndArrows(
+          path: fullPath,
+          arrowPath: source.showDirectionArrows ? arrowPath : null,
+          prev: prev,
+          curr: curr,
+          clipRect: clipRect,
+          inSubpath: inSubpath,
+          carryDistanceRef: (carryDistance, (v) => carryDistance = v),
+        );
+        prev = curr;
+      }
+      _drawStyledPath(canvas, fullPath, remainingPaint, source.dashPattern);
+      if (source.showDirectionArrows) {
+        _drawArrowPath(canvas, arrowPath);
+      }
+      return;
+    }
+
+    final splitIdx = progress.passedSegmentIndex.clamp(0, pts.length - 2);
+    final splitScreen = camera.latLngToScreenOffset(progress.displaySplitPoint);
+
+    // 1. 已走过段：0 .. splitIdx -> splitScreen（不绘制方向箭头）
+    final passedPath = Path();
+    var inPassedSubpath = false;
+    var p0 = camera.latLngToScreenOffset(pts.first);
+    for (var i = 0; i <= splitIdx; i++) {
+      final p1 = i == splitIdx
+          ? splitScreen
+          : camera.latLngToScreenOffset(pts[i + 1]);
+      if (Rect.fromPoints(p0, p1).overlaps(clipRect)) {
+        if (!inPassedSubpath) {
+          passedPath.moveTo(p0.dx, p0.dy);
+          inPassedSubpath = true;
+        }
+        passedPath.lineTo(p1.dx, p1.dy);
+      } else {
+        inPassedSubpath = false;
+      }
+      p0 = p1;
+    }
+
+    final passedPaint = Paint()
+      ..color = progress.passedColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true;
+    _drawStyledPath(canvas, passedPath, passedPaint, source.dashPattern);
+
+    // 2. 未走剩余段：splitScreen -> pts[splitIdx + 1 .. N - 1]（仅在此段绘制 48dp 方向箭头）
+    final remPath = Path();
+    final arrowPath = Path();
+    var inRemSubpath = false;
+    var carryDistance = _stepPx * 0.5;
+    var prev = splitScreen;
+    for (var i = splitIdx + 1; i < pts.length; i++) {
+      final curr = camera.latLngToScreenOffset(pts[i]);
+      inRemSubpath = _appendClippedSegmentAndArrows(
+        path: remPath,
+        arrowPath: source.showDirectionArrows ? arrowPath : null,
+        prev: prev,
+        curr: curr,
+        clipRect: clipRect,
+        inSubpath: inRemSubpath,
+        carryDistanceRef: (carryDistance, (v) => carryDistance = v),
+      );
+      prev = curr;
+    }
+
+    _drawStyledPath(canvas, remPath, remainingPaint, source.dashPattern);
+    if (source.showDirectionArrows) {
+      _drawArrowPath(canvas, arrowPath);
+    }
+  }
+
+  bool _appendClippedSegmentAndArrows({
+    required Path path,
+    required Path? arrowPath,
+    required Offset prev,
+    required Offset curr,
+    required Rect clipRect,
+    required bool inSubpath,
+    required (double, void Function(double)) carryDistanceRef,
+  }) {
+    final visible = Rect.fromPoints(prev, curr).overlaps(clipRect);
+    var nextInSubpath = inSubpath;
+    if (visible) {
+      if (!nextInSubpath) {
+        path.moveTo(prev.dx, prev.dy);
+        nextInSubpath = true;
+      }
+      path.lineTo(curr.dx, curr.dy);
+    } else {
+      nextInSubpath = false;
+    }
+
+    if (arrowPath != null) {
+      final dx = curr.dx - prev.dx;
+      final dy = curr.dy - prev.dy;
+      final segLen = math.sqrt(dx * dx + dy * dy);
+      var carryDistance = carryDistanceRef.$1;
+      if (segLen > 0.5) {
+        if (visible) {
+          final ux = dx / segLen;
+          final uy = dy / segLen;
+          var dist = carryDistance;
+          while (dist <= segLen) {
+            final t = dist / segLen;
+            final pos = Offset(prev.dx + dx * t, prev.dy + dy * t);
+            if (clipRect.contains(pos)) {
+              _appendChevron(arrowPath, pos, ux, uy);
+            }
+            dist += _stepPx;
+          }
+          carryDistance = dist - segLen;
+        } else {
+          carryDistance = (carryDistance - segLen) % _stepPx;
+          if (carryDistance < 0) carryDistance += _stepPx;
+        }
+        carryDistanceRef.$2(carryDistance);
+      }
+    }
+    return nextInSubpath;
+  }
+
+  static void _appendChevron(Path arrowPath, Offset pos, double ux, double uy) {
+    const lxBack = -_arrowHalfSize * 0.7;
+    const lxTip = _arrowHalfSize * 0.7;
+    const lyWing = _arrowHalfSize;
+    arrowPath
+      ..moveTo(
+        pos.dx + lxBack * ux + lyWing * uy,
+        pos.dy + lxBack * uy - lyWing * ux,
+      )
+      ..lineTo(
+        pos.dx + lxTip * ux,
+        pos.dy + lxTip * uy,
+      )
+      ..lineTo(
+        pos.dx + lxBack * ux - lyWing * uy,
+        pos.dy + lxBack * uy + lyWing * ux,
+      );
+  }
+
+  static void _drawStyledPath(
+    Canvas canvas,
+    Path path,
+    Paint paint,
+    List<double>? dashPattern,
+  ) {
+    if (dashPattern == null || dashPattern.length < 2) {
+      canvas.drawPath(path, paint);
+      return;
+    }
+    final dashed = Path();
+    for (final metric in path.computeMetrics()) {
+      var distance = 0.0;
+      var index = 0;
+      var draw = true;
+      while (distance < metric.length) {
+        final len = math.max(1.0, dashPattern[index % dashPattern.length]);
+        final next = math.min(distance + len, metric.length);
+        if (draw) {
+          dashed.addPath(metric.extractPath(distance, next), Offset.zero);
+        }
+        distance = next;
+        draw = !draw;
+        index++;
+      }
+    }
+    canvas.drawPath(dashed, paint);
+  }
+
+  static void _drawArrowPath(Canvas canvas, Path arrowPath) {
+    final arrowPaint = Paint()
+      ..color = const Color(0xEBFFFFFF)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.8
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true;
+    canvas.drawPath(arrowPath, arrowPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _NavigationPolylinePainter oldDelegate) {
+    return oldDelegate.camera != camera || oldDelegate.polyline != polyline;
+  }
+}
+
+/// 独立高频导航车标渲染层（零 `UniversalMapView` / `_TileMapWidget` 重建，绝对不拦截手势）。
+class _NavigationPuckLayer extends StatelessWidget {
+  final ValueListenable<_RenderedNavPuck?> puckListenable;
+
+  const _NavigationPuckLayer({required this.puckListenable});
+
+  @override
+  Widget build(BuildContext context) {
+    final camera = fmap.MapCamera.of(context);
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          size: Size.infinite,
+          painter: _NavigationPuckPainter(
+            camera: camera,
+            puckListenable: puckListenable,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NavigationPuckPainter extends CustomPainter {
+  final fmap.MapCamera camera;
+  final ValueListenable<_RenderedNavPuck?> puckListenable;
+
+  _NavigationPuckPainter({
+    required this.camera,
+    required this.puckListenable,
+  }) : super(repaint: puckListenable);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final puck = puckListenable.value;
+    if (puck == null) return;
+
+    final center = camera.latLngToScreenOffset(puck.displayPosition);
+    final visibleRect = (Offset.zero & size).inflate(32.0);
+    if (!visibleRect.contains(center)) return;
+
+    final screenAngleRad =
+        (puck.heading + camera.rotation) * math.pi / 180.0;
+
+    canvas.save();
+    canvas.translate(center.dx, center.dy);
+    canvas.rotate(screenAngleRad);
+
+    // 柔和外阴影 + 纯白底座圆盘 + 导航蓝方向箭头
+    canvas.drawCircle(
+      const Offset(0, 1.5),
+      17.0,
+      Paint()
+        ..color = const Color(0x33000000)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3.0),
+    );
+    canvas.drawCircle(
+      Offset.zero,
+      16.0,
+      Paint()
+        ..color = const Color(0xFFFFFFFF)
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true,
+    );
+
+    final arrow = Path()
+      ..moveTo(0, -10.5)
+      ..lineTo(8.0, 8.5)
+      ..lineTo(0, 4.5)
+      ..lineTo(-8.0, 8.5)
+      ..close();
+    canvas.drawPath(
+      arrow,
+      Paint()
+        ..color = const Color(0xFF1677FF)
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true,
+    );
+
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _NavigationPuckPainter oldDelegate) {
+    return oldDelegate.camera != camera;
+  }
 }
 
 typedef _SmoothMoveStarter = void Function({
@@ -868,15 +1586,27 @@ typedef _SmoothMoveStarter = void Function({
   required double targetZoom,
   required double? targetRotation,
   required bool animated,
+  Duration customDuration,
+  Curve curve,
+  bool isNavigationFollow,
 });
 
-class _TileMapControllerBackend implements MapControllerBackend {
+typedef _NavClearHandler = void Function({
+  required int clearSeq,
+  String? polylineId,
+});
+
+class _TileMapControllerBackend implements NavigationControllerBackend {
   final fmap.MapController mapController;
   final TileCoordSystem Function() coordSystemGetter;
   final bool Function() supportsSatelliteGetter;
   final VoidCallback? onProgrammaticMoveEnd;
   final _SmoothMoveStarter? onStartSmoothMove;
   final VoidCallback? onCancelSmoothMove;
+  final VoidCallback? onExitNavigationFollow;
+  final void Function(NavigationFrameUpdate frame)? onSyncNavigationFrame;
+  final _NavClearHandler? onClearNavigationSession;
+  void Function(int releasedFollowToken)? _takeoverCallback;
   bool _disposed = false;
 
   _TileMapControllerBackend({
@@ -886,12 +1616,47 @@ class _TileMapControllerBackend implements MapControllerBackend {
     this.onProgrammaticMoveEnd,
     this.onStartSmoothMove,
     this.onCancelSmoothMove,
+    this.onExitNavigationFollow,
+    this.onSyncNavigationFrame,
+    this.onClearNavigationSession,
   });
 
   @override
   MapCapabilities get capabilities => MapCapabilities.tileEngine(
         supportsSatellite: supportsSatelliteGetter(),
       );
+
+  void notifyUserCameraTakeover(int releasedFollowToken) {
+    if (!_disposed) {
+      _takeoverCallback?.call(releasedFollowToken);
+    }
+  }
+
+  @override
+  void bindUserCameraTakeoverCallback(
+    void Function(int releasedFollowToken)? callback,
+  ) {
+    _takeoverCallback = callback;
+  }
+
+  @override
+  Future<void> syncNavigationFrame(NavigationFrameUpdate frame) async {
+    if (_disposed) return;
+    onSyncNavigationFrame?.call(frame);
+  }
+
+  @override
+  Future<void> clearNavigationSession({
+    required int clearSeq,
+    String? polylineId,
+    bool resetPitchToZero = true,
+  }) async {
+    if (_disposed) return;
+    onClearNavigationSession?.call(
+      clearSeq: clearSeq,
+      polylineId: polylineId,
+    );
+  }
 
   ll.LatLng _toDisplay(LatLng wgs84) {
     final c = CoordTransform.wgs84ToTile(wgs84, coordSystemGetter());
@@ -966,6 +1731,7 @@ class _TileMapControllerBackend implements MapControllerBackend {
     bool animated = true,
   }) async {
     if (_disposed || points.isEmpty) return;
+    onExitNavigationFollow?.call();
     onCancelSmoothMove?.call();
     try {
       if (resetRotation) {
@@ -1009,6 +1775,7 @@ class _TileMapControllerBackend implements MapControllerBackend {
         // 降级直调
       }
     }
+    onExitNavigationFollow?.call();
     onCancelSmoothMove?.call();
     mapController.rotate(0.0);
     onProgrammaticMoveEnd?.call();
@@ -1029,6 +1796,7 @@ class _TileMapControllerBackend implements MapControllerBackend {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _takeoverCallback = null;
     onCancelSmoothMove?.call();
     mapController.dispose();
   }

@@ -1,6 +1,29 @@
 import CoreLocation
 import MapKit
 import UIKit
+import os.lock
+
+/// iOS 15.0+ 安全的堆分配 `os_unfair_lock` 封装（严禁按值移动底层锁结构）。
+private final class UnfairLock: @unchecked Sendable {
+    private let pointer: UnsafeMutablePointer<os_unfair_lock>
+
+    init() {
+        pointer = .allocate(capacity: 1)
+        pointer.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        pointer.deinitialize(count: 1)
+        pointer.deallocate()
+    }
+
+    @inline(__always)
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        os_unfair_lock_lock(pointer)
+        defer { os_unfair_lock_unlock(pointer) }
+        return try body()
+    }
+}
 
 /// 带样式元数据的路线折线覆盖物。
 final class CnMapPolylineOverlay: MKPolyline {
@@ -27,9 +50,18 @@ final class CnMapPolygonOverlay: MKPolygon {
     var strokeWidthPt: CGFloat = 2.0
 }
 
-/// 不可变预计算线段结构（线程安全，专供后台瓦片渲染线程并发只读）。
+/// 路线折线已走进度不可变快照（主线程写入、后台瓦片线程并发只读）。
+struct PolylineProgressSnapshot: Sendable {
+    let passedSegmentIndex: Int
+    let splitMapPoint: MKMapPoint
+    let passedColorArgb: UInt32
+}
+
+/// 不可变预计算线段结构（保留 `rawSegmentIndex` 锚定原始输入 `points` 下标，线程安全）。
 private struct PrecomputedArrowSegment: Sendable {
+    let rawSegmentIndex: Int
     let start: MKMapPoint
+    let end: MKMapPoint
     let dx: Double
     let dy: Double
     let length: Double
@@ -38,30 +70,49 @@ private struct PrecomputedArrowSegment: Sendable {
     let boundingRect: MKMapRect
 }
 
-/// 线程安全 120Hz 方向箭头折线渲染器。
+/// 线程安全 120Hz 双段进度 + 方向箭头折线渲染器。
 ///
-/// 1. 在主线程 `init` 时一次性预计算不可变累计弧长与线段包围盒数组。
-/// 2. 后台瓦片线程 `draw(_:zoomScale:in:)` 零 `UIKit` 调用，严格按屏幕像素步长 `48pt / zoomScale`
-///    插值，并对当前 `mapRect` 执行包围盒快速剔除，支持 5000+ 点路线满帧渲染。
+/// 1. 对所有 `pointCount >= 2` 的折线预计算带 `rawSegmentIndex` 的不可变线段表，彻底放弃 `super.draw` 保障无锁并发安全。
+/// 2. 后台瓦片线程 `draw(_:zoomScale:in:)` 零 `UIKit` 调用，在瓦片外扩裁剪框内将连续可见段合并为同一连续 `CGPath`
+///    分两段（已走灰段 + 未走主色段）描边，且仅在未走段且 `showDirectionArrows == true` 时绘制 48pt 白色方向箭头。
 final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
     private static let arrowStepScreenPt: Double = 48.0
     private static let arrowHalfSizeScreenPt: Double = 4.5
     private static let tilePaddingScreenPt: Double = 14.0
 
+    private let strokeColorArgb: UInt32
+    private let lineWidthScreenPt: CGFloat
+    private let dashLengthsScreenPt: [CGFloat]?
     private let showDirectionArrows: Bool
     private let segments: [PrecomputedArrowSegment]
 
-    convenience init(polylineOverlay: CnMapPolylineOverlay) {
+    private let progressLock = UnfairLock()
+    private var progressSnapshot: PolylineProgressSnapshot?
+
+    convenience init(
+        polylineOverlay: CnMapPolylineOverlay,
+        initialProgress: PolylineProgressSnapshot? = nil
+    ) {
         self.init(overlay: polylineOverlay)
+        if let initialProgress = initialProgress {
+            progressLock.withLock {
+                self.progressSnapshot = initialProgress
+            }
+        }
     }
 
     override init(overlay: MKOverlay) {
         let polylineOverlay = overlay as? CnMapPolylineOverlay
+        self.strokeColorArgb = polylineOverlay?.strokeColorArgb ?? 0xFF1677FF
+        self.lineWidthScreenPt = polylineOverlay?.lineWidthPt ?? 5.0
         self.showDirectionArrows = polylineOverlay?.showDirectionArrows ?? false
+        if let dash = polylineOverlay?.dashPattern, dash.count >= 2 {
+            self.dashLengthsScreenPt = dash.map { CGFloat(truncating: $0) }
+        } else {
+            self.dashLengthsScreenPt = nil
+        }
 
-        if let polylineOverlay = polylineOverlay,
-           polylineOverlay.showDirectionArrows,
-           polylineOverlay.pointCount >= 2 {
+        if let polylineOverlay = polylineOverlay, polylineOverlay.pointCount >= 2 {
             let count = polylineOverlay.pointCount
             let rawPoints = polylineOverlay.points()
             var built: [PrecomputedArrowSegment] = []
@@ -83,7 +134,9 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
                 )
                 built.append(
                     PrecomputedArrowSegment(
+                        rawSegmentIndex: i,
                         start: p0,
+                        end: p1,
                         dx: dx,
                         dy: dy,
                         length: len,
@@ -100,15 +153,37 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         }
 
         super.init(overlay: overlay)
-        if let polylineOverlay = polylineOverlay {
-            strokeColor = uiColor(fromArgb: polylineOverlay.strokeColorArgb)
-            lineWidth = polylineOverlay.lineWidthPt
-            lineCap = .round
-            lineJoin = .round
-            if let dash = polylineOverlay.dashPattern, dash.count >= 2 {
-                lineDashPattern = dash
-            }
+    }
+
+    /// 主线程更新已走进度并按 1.5x 3D 透视安全裕度外扩脏矩形局部刷新（杜绝 48pt 箭头翼尖残影）。
+    func applyProgress(
+        _ next: PolylineProgressSnapshot?,
+        previous: PolylineProgressSnapshot?,
+        on mapView: MKMapView
+    ) {
+        progressLock.withLock {
+            self.progressSnapshot = next
         }
+
+        guard let next = next, let prev = previous, !segments.isEmpty else {
+            setNeedsDisplay()
+            return
+        }
+
+        let minRaw = max(0, min(prev.passedSegmentIndex, next.passedSegmentIndex) - 1)
+        let maxRaw = max(prev.passedSegmentIndex, next.passedSegmentIndex) + 1
+        var dirtyRect = MKMapRect.null
+        for seg in segments where seg.rawSegmentIndex >= minRaw && seg.rawSegmentIndex <= maxRaw {
+            dirtyRect = dirtyRect.union(seg.boundingRect)
+        }
+        guard !dirtyRect.isNull else {
+            setNeedsDisplay()
+            return
+        }
+
+        let mapPointsPerPt = mapView.visibleMapRect.size.width / Double(max(mapView.bounds.width, 1.0))
+        let padMapPoints = Double(max(lineWidthScreenPt, 14.0)) * mapPointsPerPt * 1.5
+        setNeedsDisplay(dirtyRect.insetBy(dx: -padMapPoints, dy: -padMapPoints))
     }
 
     override func draw(
@@ -116,16 +191,167 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         zoomScale: MKZoomScale,
         in context: CGContext
     ) {
-        super.draw(mapRect, zoomScale: zoomScale, in: context)
+        guard !segments.isEmpty, zoomScale > 0 else { return }
 
-        guard showDirectionArrows, !segments.isEmpty, zoomScale > 0 else { return }
-
+        let progress = progressLock.withLock { self.progressSnapshot }
         let invScale = 1.0 / Double(zoomScale)
+        let padScreenPt = max(Self.tilePaddingScreenPt, Double(lineWidthScreenPt) * 2.0)
+        let padMapPoints = padScreenPt * invScale
+        let expandedRect = mapRect.insetBy(dx: -padMapPoints, dy: -padMapPoints)
+
+        let scaledLineWidth = lineWidthScreenPt / zoomScale
+        let scaledDash = dashLengthsScreenPt?.map { max(1.0, $0) / zoomScale }
+
+        guard let prog = progress else {
+            let fullPath = CGMutablePath()
+            var lastEnd: MKMapPoint?
+            for seg in segments where seg.boundingRect.intersects(expandedRect) {
+                appendContiguousSegment(from: seg.start, to: seg.end, to: fullPath, lastEnd: &lastEnd)
+            }
+            if !fullPath.isEmpty {
+                strokeCgPath(
+                    fullPath,
+                    argb: strokeColorArgb,
+                    lineWidth: scaledLineWidth,
+                    dashLengths: scaledDash,
+                    in: context
+                )
+            }
+            if showDirectionArrows {
+                drawDirectionArrows(
+                    in: context,
+                    expandedRect: expandedRect,
+                    invScale: invScale,
+                    minRawSegmentIndex: 0,
+                    splitSegmentRawIndex: nil,
+                    splitCumulativeDistance: 0.0
+                )
+            }
+            return
+        }
+
+        let splitRawIdx = max(0, prog.passedSegmentIndex)
+        let passedPath = CGMutablePath()
+        let remPath = CGMutablePath()
+        var lastPassedEnd: MKMapPoint?
+        var lastRemEnd: MKMapPoint?
+        var splitCumulativeDist: Double = 0.0
+
+        for seg in segments {
+            if seg.rawSegmentIndex < splitRawIdx {
+                if seg.boundingRect.intersects(expandedRect) {
+                    appendContiguousSegment(from: seg.start, to: seg.end, to: passedPath, lastEnd: &lastPassedEnd)
+                }
+            } else if seg.rawSegmentIndex == splitRawIdx {
+                let proj = ((prog.splitMapPoint.x - seg.start.x) * seg.dx +
+                    (prog.splitMapPoint.y - seg.start.y) * seg.dy) / (seg.length * seg.length)
+                let tSplit = min(max(proj, 0.0), 1.0)
+                let splitMp = MKMapPoint(
+                    x: seg.start.x + seg.dx * tSplit,
+                    y: seg.start.y + seg.dy * tSplit
+                )
+                splitCumulativeDist = seg.cumulativeStart + seg.length * tSplit
+
+                if seg.boundingRect.intersects(expandedRect) {
+                    if tSplit > 1e-5 {
+                        appendContiguousSegment(from: seg.start, to: splitMp, to: passedPath, lastEnd: &lastPassedEnd)
+                    }
+                    if tSplit < 1.0 - 1e-5 {
+                        appendContiguousSegment(from: splitMp, to: seg.end, to: remPath, lastEnd: &lastRemEnd)
+                    }
+                }
+            } else {
+                if seg.boundingRect.intersects(expandedRect) {
+                    appendContiguousSegment(from: seg.start, to: seg.end, to: remPath, lastEnd: &lastRemEnd)
+                }
+            }
+        }
+
+        if !passedPath.isEmpty {
+            strokeCgPath(
+                passedPath,
+                argb: prog.passedColorArgb,
+                lineWidth: scaledLineWidth,
+                dashLengths: scaledDash,
+                in: context
+            )
+        }
+        if !remPath.isEmpty {
+            strokeCgPath(
+                remPath,
+                argb: strokeColorArgb,
+                lineWidth: scaledLineWidth,
+                dashLengths: scaledDash,
+                in: context
+            )
+        }
+        if showDirectionArrows {
+            drawDirectionArrows(
+                in: context,
+                expandedRect: expandedRect,
+                invScale: invScale,
+                minRawSegmentIndex: splitRawIdx,
+                splitSegmentRawIndex: splitRawIdx,
+                splitCumulativeDistance: splitCumulativeDist
+            )
+        }
+    }
+
+    @inline(__always)
+    private func appendContiguousSegment(
+        from mp0: MKMapPoint,
+        to mp1: MKMapPoint,
+        to path: CGMutablePath,
+        lastEnd: inout MKMapPoint?
+    ) {
+        let pt0 = point(for: mp0)
+        let pt1 = point(for: mp1)
+        if let last = lastEnd,
+           abs(last.x - mp0.x) <= 1e-3 && abs(last.y - mp0.y) <= 1e-3 {
+            path.addLine(to: pt1)
+        } else {
+            path.move(to: pt0)
+            path.addLine(to: pt1)
+        }
+        lastEnd = mp1
+    }
+
+    private func strokeCgPath(
+        _ cgPath: CGPath,
+        argb: UInt32,
+        lineWidth: CGFloat,
+        dashLengths: [CGFloat]?,
+        in context: CGContext
+    ) {
+        let a = CGFloat((argb >> 24) & 0xFF) / 255.0
+        let r = CGFloat((argb >> 16) & 0xFF) / 255.0
+        let g = CGFloat((argb >> 8) & 0xFF) / 255.0
+        let b = CGFloat(argb & 0xFF) / 255.0
+
+        context.saveGState()
+        context.setStrokeColor(red: r, green: g, blue: b, alpha: a)
+        context.setLineWidth(lineWidth)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        if let dash = dashLengths, dash.count >= 2 {
+            context.setLineDash(phase: 0, lengths: dash)
+        }
+        context.addPath(cgPath)
+        context.strokePath()
+        context.restoreGState()
+    }
+
+    private func drawDirectionArrows(
+        in context: CGContext,
+        expandedRect: MKMapRect,
+        invScale: Double,
+        minRawSegmentIndex: Int,
+        splitSegmentRawIndex: Int?,
+        splitCumulativeDistance: Double
+    ) {
         let stepMapPoints = Self.arrowStepScreenPt * invScale
         guard stepMapPoints > 1e-3 else { return }
 
-        let padMapPoints = Self.tilePaddingScreenPt * invScale
-        let expandedRect = mapRect.insetBy(dx: -padMapPoints, dy: -padMapPoints)
         let halfSize = CGFloat(Self.arrowHalfSizeScreenPt * invScale)
         let strokeW = CGFloat(1.8 * invScale)
 
@@ -135,13 +361,18 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
         context.setLineCap(.round)
         context.setLineJoin(.round)
 
-        for seg in segments {
+        for seg in segments where seg.rawSegmentIndex >= minRawSegmentIndex {
             guard seg.boundingRect.intersects(expandedRect) else { continue }
 
+            let minDist = (splitSegmentRawIndex == seg.rawSegmentIndex)
+                ? max(seg.cumulativeStart, splitCumulativeDistance)
+                : seg.cumulativeStart
             let segEnd = seg.cumulativeStart + seg.length
-            let firstIdx = ceil((seg.cumulativeStart - stepMapPoints * 0.5) / stepMapPoints)
+            guard minDist <= segEnd else { continue }
+
+            let firstIdx = ceil((minDist - stepMapPoints * 0.5) / stepMapPoints)
             var distance = max(firstIdx, 0.0) * stepMapPoints + stepMapPoints * 0.5
-            while distance < seg.cumulativeStart {
+            while distance < minDist {
                 distance += stepMapPoints
             }
 
@@ -170,10 +401,11 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
     }
 }
 
-/// 覆盖物增量管理器（路线折线、圆形围栏、多边形围栏）。
+/// 覆盖物增量管理器（路线折线、圆形围栏、多边形围栏及高频路线进度局部刷新）。
 final class AppleMapOverlayManager {
     private weak var mapView: MKMapView?
     private var polylinesById: [String: CnMapPolylineOverlay] = [:]
+    private var polylineProgressById: [String: PolylineProgressSnapshot] = [:]
     private var circlesById: [String: CnMapCircleOverlay] = [:]
     private var polygonsById: [String: CnMapPolygonOverlay] = [:]
 
@@ -201,13 +433,18 @@ final class AppleMapOverlayManager {
         guard let mapView = mapView else { return }
         var toRemove: [MKOverlay] = []
         for id in removeIds {
+            polylineProgressById.removeValue(forKey: id)
             if let old = polylinesById.removeValue(forKey: id) {
                 toRemove.append(old)
             }
         }
         for item in update {
-            if let id = item["id"] as? String, let old = polylinesById.removeValue(forKey: id) {
-                toRemove.append(old)
+            if let id = item["id"] as? String {
+                // 同 ID 折线替换（如偏航重算更新新几何体）自动重置旧进度快照，杜绝跨路线旧下标越界错位
+                polylineProgressById.removeValue(forKey: id)
+                if let old = polylinesById.removeValue(forKey: id) {
+                    toRemove.append(old)
+                }
             }
         }
         if !toRemove.isEmpty {
@@ -222,6 +459,55 @@ final class AppleMapOverlayManager {
         }
         if !toAdd.isEmpty {
             mapView.addOverlays(toAdd, level: .aboveRoads)
+        }
+    }
+
+    func updatePolylineProgress(
+        polylineId: String,
+        passedSegmentIndex: Int,
+        splitCoordinate: CLLocationCoordinate2D,
+        passedColorArgb: UInt32
+    ) {
+        let next = PolylineProgressSnapshot(
+            passedSegmentIndex: max(0, passedSegmentIndex),
+            splitMapPoint: MKMapPoint(splitCoordinate),
+            passedColorArgb: passedColorArgb
+        )
+        let prev = polylineProgressById.updateValue(next, forKey: polylineId)
+        guard let mapView = mapView,
+              let overlay = polylinesById[polylineId],
+              let renderer = mapView.renderer(for: overlay) as? DirectionArrowPolylineRenderer else {
+            return
+        }
+        renderer.applyProgress(next, previous: prev, on: mapView)
+    }
+
+    func clearPolylineProgress(polylineId: String?) {
+        guard let mapView = mapView else {
+            if let id = polylineId {
+                polylineProgressById.removeValue(forKey: id)
+            } else {
+                polylineProgressById.removeAll()
+            }
+            return
+        }
+
+        if let id = polylineId {
+            let prev = polylineProgressById.removeValue(forKey: id)
+            if prev != nil,
+               let overlay = polylinesById[id],
+               let renderer = mapView.renderer(for: overlay) as? DirectionArrowPolylineRenderer {
+                renderer.applyProgress(nil, previous: prev, on: mapView)
+            }
+        } else {
+            let activeIds = Array(polylineProgressById.keys)
+            polylineProgressById.removeAll()
+            for id in activeIds {
+                if let overlay = polylinesById[id],
+                   let renderer = mapView.renderer(for: overlay) as? DirectionArrowPolylineRenderer {
+                    renderer.applyProgress(nil, previous: nil, on: mapView)
+                }
+            }
         }
     }
 
@@ -283,7 +569,10 @@ final class AppleMapOverlayManager {
 
     func renderer(for overlay: MKOverlay) -> MKOverlayRenderer {
         if let polyline = overlay as? CnMapPolylineOverlay {
-            return DirectionArrowPolylineRenderer(polylineOverlay: polyline)
+            return DirectionArrowPolylineRenderer(
+                polylineOverlay: polyline,
+                initialProgress: polylineProgressById[polyline.overlayId]
+            )
         }
         if let circle = overlay as? CnMapCircleOverlay {
             let renderer = MKCircleRenderer(circle: circle)
@@ -304,6 +593,7 @@ final class AppleMapOverlayManager {
 
     func clearInstanceResources() {
         polylinesById.removeAll()
+        polylineProgressById.removeAll()
         circlesById.removeAll()
         polygonsById.removeAll()
     }

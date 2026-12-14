@@ -4,6 +4,7 @@
 build/
 pubspec.lock
 doc/api/
+docs/
 
 # IDE
 .idea/
