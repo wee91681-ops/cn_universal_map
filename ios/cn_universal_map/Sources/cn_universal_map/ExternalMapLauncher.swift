@@ -6,7 +6,7 @@ import UIKit
 /// iOS 外部地图检测与跳转处理器（`cn_universal_map/external_nav`）。
 ///
 /// 接收经 Dart `CoordTransform.wgs84ToGcj02` 统一处理后的安全坐标：
-/// - 苹果地图：直接通过 `MKMapItem.openInMaps` 唤起系统原生路线规划；
+/// - 苹果地图：直接通过 `MKMapItem.openMaps(with:launchOptions:)` 唤起系统原生路线规划；
 /// - 高德地图（`iosamap://`）：强制 `dev=0`；
 /// - 百度地图（`baidumap://`）：强制 `coord_type=gcj02`；
 /// - 腾讯地图（`qqmap://`）：强制附带非空 `referer`。
@@ -92,7 +92,7 @@ final class ExternalMapLauncher: NSObject, FlutterPlugin {
             default:
                 dirMode = MKLaunchOptionsDirectionsModeDriving
             }
-            let ok = MKMapItem.openInMaps(
+            let ok = MKMapItem.openMaps(
                 with: items,
                 launchOptions: [MKLaunchOptionsDirectionsModeKey: dirMode]
             )
