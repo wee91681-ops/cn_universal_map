@@ -83,6 +83,9 @@ class NavSessionController
   /// 偏航重算冷却窗口（默认 `7s`，处于 `6~8s` 工业防雪崩区间）。
   final Duration rerouteCooldown;
 
+  /// 用户拖图进入自由浏览态后，无操作自动恢复跟车的超时时间（默认 `7s`；传 `null` 或 `<= Duration.zero` 关闭）。
+  final Duration? autoResumeFollowDuration;
+
   /// 主路线在 `UniversalMapView.polylines` 中的折线 ID（用于驱动双段进度变灰）。
   String routePolylineId;
   Color passedRouteColor;
@@ -98,6 +101,7 @@ class NavSessionController
   late final ValueNotifier<NavSessionState> _stateNotifier;
   StreamSubscription<int>? _takeoverSub;
   StreamSubscription<NavLocation>? _locationSub;
+  Timer? _autoResumeFollowTimer;
 
   int _currentFollowToken = 0;
   int _rerouteRequestSeq = 0;
@@ -114,6 +118,7 @@ class NavSessionController
     this.onVoiceEvent,
     this.onRouteChanged,
     this.rerouteCooldown = const Duration(seconds: 7),
+    this.autoResumeFollowDuration = const Duration(seconds: 7),
     String? routePolylineId,
     this.passedRouteColor = const Color(0xFFB8C0CC),
     this.followZoom = 17.0,
@@ -151,6 +156,7 @@ class NavSessionController
   /// 启动导航会话，可选直接绑定宿主定位流 [locationStream]。
   void start({Stream<NavLocation>? locationStream}) {
     if (_isDisposed) return;
+    _cancelAutoResumeFollowTimer();
     _isSessionActive = true;
     _currentFollowToken = renderer.nextNavigationFollowToken();
     _stateNotifier.value = _stateNotifier.value.copyWith(
@@ -191,9 +197,10 @@ class NavSessionController
     }
   }
 
-  /// 用户拖拽地图进入自由浏览态后，点击「回到车标」恢复跟车视角。
+  /// 用户拖拽地图进入自由浏览态后，点击「回到车标」或超时自动恢复跟车视角。
   void resumeFollow({bool immediate = false}) {
     if (_isDisposed) return;
+    _cancelAutoResumeFollowTimer();
     _currentFollowToken = renderer.nextNavigationFollowToken();
     _stateNotifier.value = _stateNotifier.value.copyWith(
       isFollowingCamera: true,
@@ -319,9 +326,16 @@ class NavSessionController
   void setAppForeground(bool inForeground) {
     if (_isDisposed || value.isAppInForeground == inForeground) return;
     _stateNotifier.value = value.copyWith(isAppInForeground: inForeground);
-    if (inForeground && _isSessionActive) {
+    if (!inForeground) {
+      _cancelAutoResumeFollowTimer();
+      return;
+    }
+    if (_isSessionActive) {
       // 切回前台瞬间以 Duration.zero 补发一帧全量快照瞬时对齐
       _dispatchRenderFrame(immediate: true);
+      if (!value.isFollowingCamera) {
+        _scheduleAutoResumeFollow();
+      }
     }
   }
 
@@ -344,6 +358,7 @@ class NavSessionController
   /// 结束导航会话并清理底层车标、折线进度与 3D 俯仰角。
   Future<void> stop({bool resetPitchToZero = true}) async {
     if (_isDisposed) return;
+    _cancelAutoResumeFollowTimer();
     _isSessionActive = false;
     _rerouteRequestSeq++;
     await _locationSub?.cancel();
@@ -364,6 +379,7 @@ class NavSessionController
     final wasActive = _isSessionActive;
     _isDisposed = true;
     _isSessionActive = false;
+    _cancelAutoResumeFollowTimer();
     _rerouteRequestSeq++;
     if (_observeWidgetsBinding) {
       WidgetsBinding.instance.removeObserver(this);
@@ -385,10 +401,38 @@ class NavSessionController
     _stateNotifier.dispose();
   }
 
+  void _cancelAutoResumeFollowTimer() {
+    _autoResumeFollowTimer?.cancel();
+    _autoResumeFollowTimer = null;
+  }
+
+  void _scheduleAutoResumeFollow() {
+    _cancelAutoResumeFollowTimer();
+    final delay = autoResumeFollowDuration;
+    if (_isDisposed ||
+        !_isSessionActive ||
+        !value.isAppInForeground ||
+        delay == null ||
+        delay <= Duration.zero) {
+      return;
+    }
+    _autoResumeFollowTimer = Timer(delay, () {
+      _autoResumeFollowTimer = null;
+      if (_isDisposed ||
+          !_isSessionActive ||
+          !value.isAppInForeground ||
+          value.isFollowingCamera) {
+        return;
+      }
+      resumeFollow(immediate: false);
+    });
+  }
+
   void _handleUserTakeover(int releasedToken) {
     if (_isDisposed) return;
     if (releasedToken == _currentFollowToken && value.isFollowingCamera) {
       _stateNotifier.value = value.copyWith(isFollowingCamera: false);
+      _scheduleAutoResumeFollow();
     }
   }
 

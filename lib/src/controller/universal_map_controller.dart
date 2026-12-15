@@ -128,15 +128,23 @@ class UniversalMapController implements NavMapRenderer {
     _lastProgrammaticMoveAt = DateTime.now();
   }
 
-  /// 处理平台回传的相机移动事件；若为用户真实手势且不在保护窗口内，则锁定被动重聚焦。
+  /// 处理平台回传的相机移动事件。
+  ///
+  /// iOS MapKit（`hasActiveUserMapGesture`）与 Android FlutterMap（`MapEventSource`）
+  /// 均已在底层精准区分真实用户手势与编程/窗口缩放移动，因此默认直接信任
+  /// [CameraPosition.hasGesture]（`programmaticGuard = Duration.zero`），避免程序移图后
+  /// 短时间内的真实拖拽被时间窗误吞。
+  /// 若自定义适配器无法区分手势源，调用方仍可显式传入非零 [programmaticGuard]。
   void handleCameraMove(
     CameraPosition position, {
-    Duration programmaticGuard = const Duration(milliseconds: 380),
+    Duration programmaticGuard = Duration.zero,
   }) {
     if (!position.hasGesture) return;
-    final last = _lastProgrammaticMoveAt;
-    if (last != null && DateTime.now().difference(last) < programmaticGuard) {
-      return;
+    if (programmaticGuard > Duration.zero) {
+      final last = _lastProgrammaticMoveAt;
+      if (last != null && DateTime.now().difference(last) < programmaticGuard) {
+        return;
+      }
     }
     _hasUserMovedCamera = true;
   }

@@ -86,25 +86,38 @@ void main() {
   });
 
   group('UniversalMapController gesture lock & focus override', () {
-    test('programmatic guard ignores gesture within 380ms window', () {
+    test('trusts authoritative hasGesture immediately without swallowing real drags', () {
       final controller = UniversalMapController();
       controller.markProgrammaticCameraMove();
+
+      // Programmatic camera move (hasGesture: false) must never lock user movement.
       controller.handleCameraMove(
         const CameraPosition(
           target: LatLng(30.97, 104.28),
           zoom: 14.0,
-          hasGesture: true,
+          hasGesture: false,
         ),
       );
       expect(controller.hasUserMovedCamera, isFalse);
 
+      // Explicit opt-in programmaticGuard still suppresses within the guard window.
       controller.handleCameraMove(
         const CameraPosition(
           target: LatLng(30.97, 104.28),
           zoom: 14.0,
           hasGesture: true,
         ),
-        programmaticGuard: Duration.zero,
+        programmaticGuard: const Duration(milliseconds: 380),
+      );
+      expect(controller.hasUserMovedCamera, isFalse);
+
+      // Default call trusts real user gesture immediately even right after programmatic move.
+      controller.handleCameraMove(
+        const CameraPosition(
+          target: LatLng(30.97, 104.28),
+          zoom: 14.0,
+          hasGesture: true,
+        ),
       );
       expect(controller.hasUserMovedCamera, isTrue);
 
