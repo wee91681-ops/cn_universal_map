@@ -71,6 +71,7 @@ class TileMapAdapter extends MapSDKAdapter {
       onCameraMove: onCameraMove,
       onCameraMoveEnd: onCameraMoveEnd,
       onTap: onTap,
+      onClusterTap: onClusterTap,
       onMapReady: onMapReady,
       myLocationEnabled: myLocationEnabled,
       myLocationOverride: myLocationOverride,
@@ -92,6 +93,7 @@ class _TileMapWidget extends StatefulWidget {
   final CameraCallback? onCameraMove;
   final CameraCallback? onCameraMoveEnd;
   final TapCallback? onTap;
+  final ClusterTapCallback? onClusterTap;
   final VoidCallback? onMapReady;
   final bool myLocationEnabled;
   final LatLng? myLocationOverride;
@@ -110,6 +112,7 @@ class _TileMapWidget extends StatefulWidget {
     required this.onCameraMove,
     required this.onCameraMoveEnd,
     required this.onTap,
+    required this.onClusterTap,
     required this.onMapReady,
     required this.myLocationEnabled,
     required this.myLocationOverride,
@@ -168,6 +171,11 @@ class _TileMapWidgetState extends State<_TileMapWidget>
   final ValueNotifier<String?> _activeNavPolylineIdNotifier =
       ValueNotifier<String?>(null);
 
+  // 折线投影坐标与排序标点缓存，避免父组件高频 rebuild 时在 UI 线程重复做 GCJ-02 三角变换与排序
+  List<_DisplayPolyline> _cachedDisplayPolylines = const <_DisplayPolyline>[];
+  List<MapMarker> _cachedSortedMarkers = const <MapMarker>[];
+  TileCoordSystem? _cachedGeometryCoordSystem;
+
   @override
   void initState() {
     super.initState();
@@ -203,7 +211,50 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       widget.tileSourceConfig,
     );
     _syncAnnotationTileProvider(widget.tileSourceConfig);
+    _rebuildCachedPolylines();
+    _rebuildCachedMarkers();
+    _cachedGeometryCoordSystem = widget.tileSourceConfig.coordSystem;
     _eventSub = _mapController.mapEventStream.listen(_handleMapEvent);
+  }
+
+  void _rebuildCachedPolylines() {
+    final result = <_DisplayPolyline>[];
+    for (final p in widget.polylines) {
+      if (p.points.length < 2) continue;
+      final pts = p.points.map(_toDisplay).toList(growable: false);
+      result.add(_DisplayPolyline(source: p, displayPoints: pts));
+    }
+    _cachedDisplayPolylines = result;
+  }
+
+  void _rebuildCachedMarkers() {
+    if (widget.markers.isEmpty) {
+      _cachedSortedMarkers = const <MapMarker>[];
+      return;
+    }
+    final sorted = widget.markers.toList()
+      ..sort((a, b) => a.zIndex.compareTo(b.zIndex));
+    _cachedSortedMarkers = sorted;
+  }
+
+  static bool _polylinesEqual(Set<MapPolyline> a, Set<MapPolyline> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    final aById = <String, MapPolyline>{for (final p in a) p.id: p};
+    for (final bp in b) {
+      final ap = aById[bp.id];
+      if (ap == null ||
+          ap.color != bp.color ||
+          ap.width != bp.width ||
+          ap.borderColor != bp.borderColor ||
+          ap.borderWidth != bp.borderWidth ||
+          ap.showDirectionArrows != bp.showDirectionArrows ||
+          !listEquals(ap.dashPattern, bp.dashPattern) ||
+          !_hasSamePolylinePoints(ap, bp)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   @override
@@ -229,6 +280,15 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       oldWidget.controller?.detachBackend(_backend);
       widget.controller?.attachBackend(_backend);
     }
+    final coordChanged =
+        _cachedGeometryCoordSystem != widget.tileSourceConfig.coordSystem;
+    if (coordChanged || !_polylinesEqual(oldWidget.polylines, widget.polylines)) {
+      _rebuildCachedPolylines();
+    }
+    if (coordChanged || !setEquals(oldWidget.markers, widget.markers)) {
+      _rebuildCachedMarkers();
+    }
+    _cachedGeometryCoordSystem = widget.tileSourceConfig.coordSystem;
     _resetNavProgressIfActivePolylineReplaced(oldWidget.polylines);
   }
 
@@ -631,12 +691,18 @@ class _TileMapWidgetState extends State<_TileMapWidget>
     }
   }
 
+  static String _headersSignature(Map<String, String> headers) {
+    if (headers.isEmpty) return '';
+    final keys = headers.keys.toList()..sort();
+    return keys.map((k) => '$k=${headers[k]}').join('&');
+  }
+
   String _computeBaseSignature(TileSourceConfig config, MapStyle style) {
     final useSatellite =
         style == MapStyle.satellite && config.supportsSatellite;
     final activeBaseUrl =
         useSatellite ? config.satelliteUrlTemplate! : config.baseUrlTemplate;
-    return 'base_${activeBaseUrl}_${config.coordSystem.name}';
+    return 'base_${activeBaseUrl}_${config.coordSystem.name}_${config.isTms}_${_headersSignature(config.headers)}';
   }
 
   void _syncAnnotationTileProvider(TileSourceConfig config) {
@@ -646,7 +712,8 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       _annotationLayerTileProvider = null;
       return;
     }
-    final nextSig = 'anno_$annoUrl';
+    final nextSig =
+        'anno_${annoUrl}_${config.isTms}_${_headersSignature(config.headers)}';
     if (nextSig != _annotationLayerProviderSignature ||
         _annotationLayerTileProvider == null) {
       _annotationLayerProviderSignature = nextSig;
@@ -782,9 +849,10 @@ class _TileMapWidgetState extends State<_TileMapWidget>
     final activeBaseUrl =
         useSatellite ? config.satelliteUrlTemplate! : config.baseUrlTemplate;
 
+    final headersSig = _headersSignature(config.headers);
     Widget baseTileLayer = fmap.TileLayer(
       key: ValueKey<String>(
-        'base_${activeBaseUrl}_${config.coordSystem.name}_${config.isTms}',
+        'base_${activeBaseUrl}_${config.coordSystem.name}_${config.isTms}_$headersSig',
       ),
       urlTemplate: activeBaseUrl,
       subdomains: config.subdomains,
@@ -792,6 +860,8 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       userAgentPackageName: config.userAgentPackageName,
       maxNativeZoom: config.maxNativeZoom,
       tileProvider: _baseLayerTileProvider,
+      evictErrorTileStrategy:
+          fmap.EvictErrorTileStrategy.notVisibleRespectMargin,
       errorTileCallback: (tile, error, stackTrace) {
         CnUniversalMap.log(
           MapLogLevel.debug,
@@ -816,13 +886,17 @@ class _TileMapWidgetState extends State<_TileMapWidget>
           _createIndependentTileProvider(config);
       _annotationLayerTileProvider = annoProvider;
       annotationTileLayer = fmap.TileLayer(
-        key: ValueKey<String>('anno_${annotationUrl}_${config.isTms}'),
+        key: ValueKey<String>(
+          'anno_${annotationUrl}_${config.isTms}_$headersSig',
+        ),
         urlTemplate: annotationUrl,
         subdomains: config.subdomains,
         tms: config.isTms,
         userAgentPackageName: config.userAgentPackageName,
         maxNativeZoom: config.maxNativeZoom,
         tileProvider: annoProvider,
+        evictErrorTileStrategy:
+            fmap.EvictErrorTileStrategy.notVisibleRespectMargin,
       );
       if (widget.isDark && !useSatellite) {
         annotationTileLayer = ColorFiltered(
@@ -832,23 +906,11 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       }
     }
 
-    // 转换折线与方向箭头数据
-    final displayPolylines = <_DisplayPolyline>[];
-    for (final p in widget.polylines) {
-      if (p.points.length < 2) continue;
-      final pts = p.points.map(_toDisplay).toList(growable: false);
-      displayPolylines.add(_DisplayPolyline(source: p, displayPoints: pts));
-    }
+    // 复用缓存的折线投影坐标与排序标点，避免父级高频 rebuild 反复在 UI 线程做三角变换
+    final displayPolylines = _cachedDisplayPolylines;
+    final sortedMarkers = _cachedSortedMarkers;
 
-    // 按 zIndex 升序排列标点，确保高优先级标点在最上层
-    final sortedMarkers = widget.markers.toList()
-      ..sort((a, b) => a.zIndex.compareTo(b.zIndex));
-
-    final fmapMarkers = <fmap.Marker>[
-      for (final m in sortedMarkers) _buildFlutterMapMarker(m),
-    ];
-
-    return fmap.FlutterMap(
+    final mapWidget = fmap.FlutterMap(
       mapController: _mapController,
       options: fmap.MapOptions(
         initialCenter: _toDisplay(widget.initialCameraPosition.target),
@@ -968,7 +1030,13 @@ class _TileMapWidgetState extends State<_TileMapWidget>
               );
             },
           ),
-        if (fmapMarkers.isNotEmpty) fmap.MarkerLayer(markers: fmapMarkers),
+        if (sortedMarkers.isNotEmpty)
+          _ClusteredMarkerLayer(
+            markers: sortedMarkers,
+            toDisplay: _toDisplay,
+            buildMarker: _buildFlutterMapMarker,
+            onClusterTap: _handleClusterTap,
+          ),
         if (widget.myLocationEnabled && widget.myLocationOverride != null)
           ValueListenableBuilder<_RenderedNavPuck?>(
             valueListenable: _navPuckNotifier,
@@ -984,6 +1052,58 @@ class _TileMapWidgetState extends State<_TileMapWidget>
           ),
         _NavigationPuckLayer(puckListenable: _navPuckNotifier),
       ],
+    );
+
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      // iOS 降级纯瓦片模式时，在屏幕左边缘 24pt 预留侧滑返回区，防止 FlutterMap 抢占 Cupertino 边缘滑返手势
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          mapWidget,
+          const Positioned(
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 24.0,
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              child: SizedBox.expand(),
+            ),
+          ),
+        ],
+      );
+    }
+    return mapWidget;
+  }
+
+  void _handleClusterTap(List<MapMarker> members, ll.LatLng centerDisplay) {
+    if (members.isEmpty) return;
+    double minLat = members.first.position.latitude;
+    double maxLat = minLat;
+    double minLng = members.first.position.longitude;
+    double maxLng = minLng;
+    for (final m in members.skip(1)) {
+      if (m.position.latitude < minLat) minLat = m.position.latitude;
+      if (m.position.latitude > maxLat) maxLat = m.position.latitude;
+      if (m.position.longitude < minLng) minLng = m.position.longitude;
+      if (m.position.longitude > maxLng) maxLng = m.position.longitude;
+    }
+    final isCoLocated = (maxLat - minLat).abs() < 1e-5 &&
+        (maxLng - minLng).abs() < 1e-5;
+    double currentZoom = 15.0;
+    try {
+      currentZoom = _mapController.camera.zoom;
+    } catch (_) {}
+
+    if (isCoLocated || currentZoom >= 17.5) {
+      widget.onClusterTap?.call(members.map((m) => m.id).toList(growable: false));
+      return;
+    }
+    _startSmoothCameraTransition(
+      targetCenter: centerDisplay,
+      targetZoom: (currentZoom + 2.0).clamp(2.0, 18.0),
+      targetRotation: null,
+      animated: true,
     );
   }
 
@@ -1085,6 +1205,146 @@ class _DisplayPolyline {
     required this.source,
     required this.displayPoints,
   });
+}
+
+/// 瓦片端屏幕空间点聚合层（对标 iOS MapKit 原生点聚合）：
+/// 仅对携带非空 `clusterGroupId` 的标点按屏幕像素距离（44dp）做轻量贪心聚合；
+/// 未设置 `clusterGroupId` 的标点（如选中气泡、起终点大头针）直接原样透传。
+class _ClusteredMarkerLayer extends StatelessWidget {
+  static const double _clusterRadiusPx = 44.0;
+
+  final List<MapMarker> markers;
+  final ll.LatLng Function(LatLng wgs84) toDisplay;
+  final fmap.Marker Function(MapMarker marker) buildMarker;
+  final void Function(List<MapMarker> members, ll.LatLng centerDisplay)
+      onClusterTap;
+
+  const _ClusteredMarkerLayer({
+    required this.markers,
+    required this.toDisplay,
+    required this.buildMarker,
+    required this.onClusterTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final camera = fmap.MapCamera.of(context);
+    final result = <fmap.Marker>[];
+    final grouped = <String, List<MapMarker>>{};
+
+    for (final m in markers) {
+      final gid = m.clusterGroupId;
+      if (gid == null || gid.isEmpty) {
+        result.add(buildMarker(m));
+      } else {
+        (grouped[gid] ??= <MapMarker>[]).add(m);
+      }
+    }
+
+    const radiusSq = _clusterRadiusPx * _clusterRadiusPx;
+    for (final group in grouped.values) {
+      if (group.length <= 1) {
+        for (final m in group) {
+          result.add(buildMarker(m));
+        }
+        continue;
+      }
+
+      final clusters = <({
+        Offset anchorPx,
+        List<MapMarker> members,
+        double sumLat,
+        double sumLng,
+      })>[];
+
+      for (final m in group) {
+        final display = toDisplay(m.position);
+        final px = camera.latLngToScreenOffset(display);
+        var merged = false;
+        for (var i = 0; i < clusters.length; i++) {
+          final c = clusters[i];
+          final dx = px.dx - c.anchorPx.dx;
+          final dy = px.dy - c.anchorPx.dy;
+          if (dx * dx + dy * dy <= radiusSq) {
+            c.members.add(m);
+            clusters[i] = (
+              anchorPx: c.anchorPx,
+              members: c.members,
+              sumLat: c.sumLat + display.latitude,
+              sumLng: c.sumLng + display.longitude,
+            );
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          clusters.add((
+            anchorPx: px,
+            members: <MapMarker>[m],
+            sumLat: display.latitude,
+            sumLng: display.longitude,
+          ));
+        }
+      }
+
+      for (final c in clusters) {
+        if (c.members.length == 1) {
+          result.add(buildMarker(c.members.first));
+          continue;
+        }
+        final count = c.members.length;
+        final centerDisplay = ll.LatLng(
+          c.sumLat / count,
+          c.sumLng / count,
+        );
+        final badgeSize = count >= 100 ? 42.0 : (count >= 10 ? 38.0 : 34.0);
+        final label = count > 99 ? '99+' : '$count';
+        result.add(
+          fmap.Marker(
+            point: centerDisplay,
+            width: badgeSize,
+            height: badgeSize,
+            alignment: Alignment.center,
+            child: GestureDetector(
+              onTap: () => onClusterTap(c.members, centerDisplay),
+              child: Container(
+                width: badgeSize,
+                height: badgeSize,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0xFFFF6A00),
+                  border: Border.all(
+                    color: const Color(0xFFFFFFFF),
+                    width: 2.2,
+                  ),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x4D000000),
+                      blurRadius: 6,
+                      offset: Offset(0, 2),
+                    ),
+                  ],
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  label,
+                  style: const TextStyle(
+                    color: Color(0xFFFFFFFF),
+                    fontSize: 13.0,
+                    fontWeight: FontWeight.w800,
+                    height: 1.0,
+                    decoration: TextDecoration.none,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+    }
+
+    return fmap.MarkerLayer(markers: result);
+  }
 }
 
 /// 瓦片端导航风格方向箭头层：按固定屏幕像素步长（48dp）+ 视口裁剪绘制。

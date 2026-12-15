@@ -39,12 +39,30 @@ class CachedTileProvider extends TileProvider {
         super(headers: Map<String, String>.of(headers));
 
   @override
+  bool get supportsCancelLoading => true;
+
+  @override
   ImageProvider getImage(TileCoordinates coordinates, TileLayer options) {
     final url = getTileUrl(coordinates, options);
     return _CachedTileImageProvider(
       url: url,
       cacheManager: cacheManager,
       headers: customHeaders,
+    );
+  }
+
+  @override
+  ImageProvider getImageWithCancelLoadingSupport(
+    TileCoordinates coordinates,
+    TileLayer options,
+    Future<void> cancelLoading,
+  ) {
+    final url = getTileUrl(coordinates, options);
+    return _CachedTileImageProvider(
+      url: url,
+      cacheManager: cacheManager,
+      headers: customHeaders,
+      cancelLoading: cancelLoading,
     );
   }
 }
@@ -88,11 +106,13 @@ class _CachedTileImageProvider
   final String url;
   final BaseCacheManager cacheManager;
   final Map<String, String> headers;
+  final Future<void>? cancelLoading;
 
   const _CachedTileImageProvider({
     required this.url,
     required this.cacheManager,
     required this.headers,
+    this.cancelLoading,
   });
 
   @override
@@ -120,32 +140,51 @@ class _CachedTileImageProvider
     _CachedTileImageProvider key,
     ImageDecoderCallback decode,
   ) async {
+    var cancelled = false;
+    key.cancelLoading?.then((_) => cancelled = true);
     var hasCachedFile = false;
     try {
-      final file = await key.cacheManager.getSingleFile(
+      if (cancelled) {
+        throw StateError('Tile loading cancelled before fetch: ${key.url}');
+      }
+      final fileFuture = key.cacheManager.getSingleFile(
         key.url,
         headers: key.headers,
       );
+      final file = key.cancelLoading == null
+          ? await fileFuture
+          : await Future.any<dynamic>([
+              fileFuture,
+              key.cancelLoading!.then((_) => null),
+            ]);
+      if (cancelled || file == null) {
+        throw StateError('Tile loading cancelled during fetch: ${key.url}');
+      }
       hasCachedFile = true;
-      final bytes = await file.readAsBytes();
+      final bytes = await (file as dynamic).readAsBytes() as Uint8List;
+      if (cancelled) {
+        throw StateError('Tile loading cancelled before decode: ${key.url}');
+      }
       if (bytes.isEmpty) {
         throw StateError('Empty tile image bytes for ${key.url}');
       }
       final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       return await decode(buffer);
     } catch (error, stackTrace) {
-      if (hasCachedFile) {
+      if (hasCachedFile && !cancelled) {
         // 清理 0 字节或损坏的磁盘缓存文件，避免 30 天内持续解码失败
         unawaited(
           key.cacheManager.removeFile(key.url).catchError((Object _) {}),
         );
       }
-      CnUniversalMap.log(
-        MapLogLevel.debug,
-        '[CachedTileProvider] 瓦片加载失败: ${key.url}',
-        error,
-        stackTrace,
-      );
+      if (!cancelled) {
+        CnUniversalMap.log(
+          MapLogLevel.debug,
+          '[CachedTileProvider] 瓦片加载失败: ${key.url}',
+          error,
+          stackTrace,
+        );
+      }
       rethrow;
     }
   }
@@ -155,9 +194,16 @@ class _CachedTileImageProvider
     if (identical(this, other)) return true;
     return other is _CachedTileImageProvider &&
         other.url == url &&
-        identical(other.cacheManager, cacheManager);
+        identical(other.cacheManager, cacheManager) &&
+        mapEquals(other.headers, headers);
   }
 
   @override
-  int get hashCode => Object.hash(url, identityHashCode(cacheManager));
+  int get hashCode => Object.hash(
+        url,
+        identityHashCode(cacheManager),
+        Object.hashAll(
+          headers.entries.map((e) => Object.hash(e.key, e.value)),
+        ),
+      );
 }
