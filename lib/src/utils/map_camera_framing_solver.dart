@@ -288,14 +288,18 @@ class MapCameraFramingSolver {
     required Size viewportSize,
     double topObstruction = 0.0,
     double bottomObstruction = 0.0,
+    double leftObstruction = 0.0,
+    double rightObstruction = 0.0,
     double rightToolbarBottomOffset = 0.0,
     int rightToolbarButtonCount = 0,
+    double rightToolbarButtonSize = 44.0,
     double? focusToggleBottomOffset,
     double focusToggleWidth = 152.0,
     double focusToggleHeight = 40.0,
     List<Rect> extraObstacles = const [],
     bool? userPrimaryOnlyOverride,
     double minStageHeight = 120.0,
+    double minStageWidth = 120.0,
     double minContextSpanMeters = 250.0,
   }) {
     final focusState = resolveDualLayerFocus(
@@ -317,27 +321,41 @@ class MapCameraFramingSolver {
       if (!effectivePrimaryOnly) ...scene.approachPolylines,
     ];
 
+    final clampedLeftObs = math.max(0.0, leftObstruction);
+    final clampedRightObs = math.max(0.0, rightObstruction);
+    final usableWidth = viewportSize.width - clampedLeftObs - clampedRightObs;
+
     final obstacles = <Rect>[...extraObstacles];
     if (rightToolbarButtonCount > 0 &&
-        viewportSize.width > 80.0 &&
+        usableWidth > 80.0 &&
         viewportSize.height > 80.0) {
-      final toolbarHeight = rightToolbarButtonCount * 44.0 +
+      final toolbarHeight = rightToolbarButtonCount * rightToolbarButtonSize +
           (rightToolbarButtonCount - 1) * 10.0;
       final fabTop =
           viewportSize.height - rightToolbarBottomOffset - toolbarHeight;
-      final fabLeft = viewportSize.width - 14.0 - 44.0;
-      obstacles.add(Rect.fromLTWH(fabLeft, fabTop, 44.0, toolbarHeight));
+      final fabLeft = viewportSize.width -
+          clampedRightObs -
+          14.0 -
+          rightToolbarButtonSize;
+      obstacles.add(
+        Rect.fromLTWH(fabLeft, fabTop, rightToolbarButtonSize, toolbarHeight),
+      );
     }
 
     if (focusState.showFocusToggle &&
         focusToggleWidth > 0.0 &&
         focusToggleHeight > 0.0 &&
-        viewportSize.width > (focusToggleWidth + 28.0) &&
+        usableWidth > (focusToggleWidth + 28.0) &&
         viewportSize.height > 80.0) {
       final pillBottom = focusToggleBottomOffset ?? rightToolbarBottomOffset;
       final pillTop = viewportSize.height - pillBottom - focusToggleHeight;
       obstacles.add(
-        Rect.fromLTWH(14.0, pillTop, focusToggleWidth, focusToggleHeight),
+        Rect.fromLTWH(
+          clampedLeftObs + 14.0,
+          pillTop,
+          focusToggleWidth,
+          focusToggleHeight,
+        ),
       );
     }
 
@@ -345,10 +363,13 @@ class MapCameraFramingSolver {
       viewportSize: viewportSize,
       topObstruction: topObstruction,
       bottomObstruction: bottomObstruction,
+      leftObstruction: clampedLeftObs,
+      rightObstruction: clampedRightObs,
       polylines: polylines,
       markers: markers,
       obstacles: obstacles,
       minStageHeight: minStageHeight,
+      minStageWidth: minStageWidth,
       minContextSpanMeters: minContextSpanMeters,
     );
 
@@ -365,10 +386,13 @@ class MapCameraFramingSolver {
     required Size viewportSize,
     double topObstruction = 0.0,
     double bottomObstruction = 0.0,
+    double leftObstruction = 0.0,
+    double rightObstruction = 0.0,
     List<MapFramingPolyline> polylines = const [],
     List<MapFramingMarker> markers = const [],
     List<Rect> obstacles = const [],
     double minStageHeight = 120.0,
+    double minStageWidth = 120.0,
     double minContextSpanMeters = 250.0,
     double minZoom = 3.0,
     double maxZoomLimit = 17.6,
@@ -381,8 +405,11 @@ class MapCameraFramingSolver {
 
     final clampedTop = topObstruction.clamp(0.0, h);
     final clampedBottom = bottomObstruction.clamp(0.0, h);
+    final clampedLeft = leftObstruction.clamp(0.0, w);
+    final clampedRight = rightObstruction.clamp(0.0, w);
+    final stageWidth = w - clampedLeft - clampedRight;
     final stageHeight = h - clampedTop - clampedBottom;
-    if (stageHeight < minStageHeight) {
+    if (stageHeight < minStageHeight || stageWidth < minStageWidth) {
       return null;
     }
 
@@ -392,14 +419,14 @@ class MapCameraFramingSolver {
     );
     if (scene == null) return null;
 
-    final shortSide = math.min(w, stageHeight);
-    final hMargin = (w * 0.075).clamp(16.0, 56.0);
+    final shortSide = math.min(stageWidth, stageHeight);
+    final hMargin = (stageWidth * 0.075).clamp(16.0, 56.0);
     final vMargin = (shortSide * 0.085).clamp(14.0, 44.0);
 
     final baseSafeRect = Rect.fromLTRB(
-      hMargin,
+      clampedLeft + hMargin,
       clampedTop + vMargin,
-      w - hMargin,
+      w - clampedRight - hMargin,
       h - clampedBottom - vMargin,
     );
     if (baseSafeRect.width <= 24.0 || baseSafeRect.height <= 24.0) {
@@ -450,61 +477,68 @@ class MapCameraFramingSolver {
       );
     }
 
-    // 2. 余量不足以平移逃逸时：按障碍所在方位生成收缩候选框重解，取无碰撞且 zoom 最高的解
+    // 2. 余量不足以平移逃逸时：按障碍所在方位生成单边与多障碍联合收缩候选框重解，取无碰撞且 zoom 最高的解
     const clearance = 8.0;
     final candidateRects = <Rect>[];
+    void addCandidate(Rect rect) {
+      if (rect.width < 36.0 || rect.height < 36.0) return;
+      if (!candidateRects.contains(rect)) {
+        candidateRects.add(rect);
+      }
+    }
+
+    double jointLeft = baseSafeRect.left;
+    double jointRight = baseSafeRect.right;
+    double jointTop = baseSafeRect.top;
+    double jointBottom = baseSafeRect.bottom;
+
     for (final obs in activeObstacles) {
       if (obs.center.dx >= baseSafeRect.center.dx) {
         final r = math.min(baseSafeRect.right, obs.left - clearance);
-        if (r - baseSafeRect.left >= 36.0) {
-          candidateRects.add(
-            Rect.fromLTRB(
-              baseSafeRect.left,
-              baseSafeRect.top,
-              r,
-              baseSafeRect.bottom,
-            ),
-          );
-        }
+        jointRight = math.min(jointRight, r);
+        addCandidate(
+          Rect.fromLTRB(baseSafeRect.left, baseSafeRect.top, r, baseSafeRect.bottom),
+        );
       } else {
         final l = math.max(baseSafeRect.left, obs.right + clearance);
-        if (baseSafeRect.right - l >= 36.0) {
-          candidateRects.add(
-            Rect.fromLTRB(
-              l,
-              baseSafeRect.top,
-              baseSafeRect.right,
-              baseSafeRect.bottom,
-            ),
-          );
-        }
+        jointLeft = math.max(jointLeft, l);
+        addCandidate(
+          Rect.fromLTRB(l, baseSafeRect.top, baseSafeRect.right, baseSafeRect.bottom),
+        );
       }
 
       if (obs.center.dy >= baseSafeRect.center.dy) {
         final b = math.min(baseSafeRect.bottom, obs.top - clearance);
-        if (b - baseSafeRect.top >= 36.0) {
-          candidateRects.add(
-            Rect.fromLTRB(
-              baseSafeRect.left,
-              baseSafeRect.top,
-              baseSafeRect.right,
-              b,
-            ),
-          );
-        }
+        jointBottom = math.min(jointBottom, b);
+        addCandidate(
+          Rect.fromLTRB(baseSafeRect.left, baseSafeRect.top, baseSafeRect.right, b),
+        );
       } else {
         final t = math.max(baseSafeRect.top, obs.bottom + clearance);
-        if (baseSafeRect.bottom - t >= 36.0) {
-          candidateRects.add(
-            Rect.fromLTRB(
-              baseSafeRect.left,
-              t,
-              baseSafeRect.right,
-              baseSafeRect.bottom,
-            ),
-          );
-        }
+        jointTop = math.max(jointTop, t);
+        addCandidate(
+          Rect.fromLTRB(baseSafeRect.left, t, baseSafeRect.right, baseSafeRect.bottom),
+        );
       }
+    }
+
+    if (activeObstacles.length > 1) {
+      // 联合收缩：解决左右双障碍（左下胶囊 + 右侧工具栏）或顶底组合障碍同时碰撞时单边裁切无解的问题
+      addCandidate(
+        Rect.fromLTRB(jointLeft, baseSafeRect.top, jointRight, baseSafeRect.bottom),
+      );
+      addCandidate(
+        Rect.fromLTRB(baseSafeRect.left, jointTop, baseSafeRect.right, jointBottom),
+      );
+      addCandidate(
+        Rect.fromLTRB(jointLeft, baseSafeRect.top, jointRight, jointBottom),
+      );
+      addCandidate(
+        Rect.fromLTRB(jointLeft, jointTop, jointRight, baseSafeRect.bottom),
+      );
+      addCandidate(
+        Rect.fromLTRB(jointLeft, jointTop, jointRight, jointBottom),
+      );
     }
 
     _InternalSolveAttempt? bestClean;
@@ -664,6 +698,21 @@ class MapCameraFramingSolver {
         needUp = math.max(needUp, (rect.bottom + pad) - obs.top);
         needDown = math.max(needDown, (obs.bottom + pad) - rect.top);
       }
+
+      for (final seg in scene.segments) {
+        final escape = seg.computeEscapeNeeds(
+          obstacle: obs,
+          cameraCenterZ0: attempt.cameraCenterZ0,
+          scale: attempt.scale,
+          viewportSize: viewportSize,
+          pad: pad,
+        );
+        if (escape == null) continue;
+        needLeft = math.max(needLeft, escape.left);
+        needRight = math.max(needRight, escape.right);
+        needUp = math.max(needUp, escape.up);
+        needDown = math.max(needDown, escape.down);
+      }
     }
 
     final candidates = <({Offset shift, double cost})>[];
@@ -770,6 +819,84 @@ class _PolylineSegmentZ0 {
       halfH + (b.dy - cameraCenterZ0.dy) * scale,
     );
     return _segmentIntersectsRect(p0, p1, target.inflate(halfStroke));
+  }
+
+  /// 计算当线段穿透 [obstacle] 时，沿四向纯平移完全脱离该障碍所需的最小像素位移。
+  ///
+  /// 水平平移不改变 `y`，因此将线段裁剪到障碍水平带 `[obs.top - halfStroke, obs.bottom + halfStroke]`
+  /// 得到的 `x` 跨度决定了完全避让的精确水平位移；垂直方向同理。
+  ({double left, double right, double up, double down})? computeEscapeNeeds({
+    required Rect obstacle,
+    required Offset cameraCenterZ0,
+    required double scale,
+    required Size viewportSize,
+    required double pad,
+  }) {
+    final halfW = viewportSize.width * 0.5;
+    final halfH = viewportSize.height * 0.5;
+    final p0 = Offset(
+      halfW + (a.dx - cameraCenterZ0.dx) * scale,
+      halfH + (a.dy - cameraCenterZ0.dy) * scale,
+    );
+    final p1 = Offset(
+      halfW + (b.dx - cameraCenterZ0.dx) * scale,
+      halfH + (b.dy - cameraCenterZ0.dy) * scale,
+    );
+    final inflated = obstacle.inflate(halfStroke);
+    if (!_segmentIntersectsRect(p0, p1, inflated)) {
+      return null;
+    }
+
+    final hBand = _clipToRange(p0.dy, p1.dy, inflated.top, inflated.bottom);
+    final vBand = _clipToRange(p0.dx, p1.dx, inflated.left, inflated.right);
+
+    double left = 0.0;
+    double right = 0.0;
+    if (hBand != null) {
+      final x0 = p0.dx + (p1.dx - p0.dx) * hBand.$1;
+      final x1 = p0.dx + (p1.dx - p0.dx) * hBand.$2;
+      final bandMinX = math.min(x0, x1) - halfStroke;
+      final bandMaxX = math.max(x0, x1) + halfStroke;
+      left = math.max(0.0, (bandMaxX + pad) - obstacle.left);
+      right = math.max(0.0, (obstacle.right + pad) - bandMinX);
+    }
+
+    double up = 0.0;
+    double down = 0.0;
+    if (vBand != null) {
+      final y0 = p0.dy + (p1.dy - p0.dy) * vBand.$1;
+      final y1 = p0.dy + (p1.dy - p0.dy) * vBand.$2;
+      final bandMinY = math.min(y0, y1) - halfStroke;
+      final bandMaxY = math.max(y0, y1) + halfStroke;
+      up = math.max(0.0, (bandMaxY + pad) - obstacle.top);
+      down = math.max(0.0, (obstacle.bottom + pad) - bandMinY);
+    }
+
+    return (left: left, right: right, up: up, down: down);
+  }
+
+  static (double, double)? _clipToRange(
+    double v0,
+    double v1,
+    double minVal,
+    double maxVal,
+  ) {
+    final dv = v1 - v0;
+    if (dv.abs() < 1e-9) {
+      if (v0 < minVal || v0 > maxVal) return null;
+      return (0.0, 1.0);
+    }
+    var t0 = (minVal - v0) / dv;
+    var t1 = (maxVal - v0) / dv;
+    if (t0 > t1) {
+      final tmp = t0;
+      t0 = t1;
+      t1 = tmp;
+    }
+    final clampedStart = math.max(0.0, t0);
+    final clampedEnd = math.min(1.0, t1);
+    if (clampedStart > clampedEnd) return null;
+    return (clampedStart, clampedEnd);
   }
 
   static bool _segmentIntersectsRect(Offset p0, Offset p1, Rect r) {

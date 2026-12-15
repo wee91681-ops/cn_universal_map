@@ -73,6 +73,7 @@ class AppleMapAdapter extends MapSDKAdapter {
     bool showTraffic = false,
     MapStyle mapStyle = MapStyle.standard,
     double attributionBottomInset = 0.0,
+    double? attributionTopSafeClearance,
     UniversalMapController? controller,
     bool isDark = false,
   }) {
@@ -91,6 +92,7 @@ class AppleMapAdapter extends MapSDKAdapter {
       showTraffic: showTraffic,
       mapStyle: mapStyle,
       attributionBottomInset: attributionBottomInset,
+      attributionTopSafeClearance: attributionTopSafeClearance,
       controller: controller,
       isDark: isDark,
       channelFactory: _channelFactory,
@@ -114,6 +116,7 @@ class _AppleMapPlatformWidget extends StatefulWidget {
   final bool showTraffic;
   final MapStyle mapStyle;
   final double attributionBottomInset;
+  final double? attributionTopSafeClearance;
   final UniversalMapController? controller;
   final bool isDark;
   final AppleMapChannelFactory channelFactory;
@@ -134,6 +137,7 @@ class _AppleMapPlatformWidget extends StatefulWidget {
     required this.showTraffic,
     required this.mapStyle,
     required this.attributionBottomInset,
+    required this.attributionTopSafeClearance,
     required this.controller,
     required this.isDark,
     required this.channelFactory,
@@ -241,6 +245,8 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
       'showTraffic': widget.showTraffic,
       'mapStyle': widget.mapStyle.name,
       'attributionBottomInset': widget.attributionBottomInset,
+      if (widget.attributionTopSafeClearance != null)
+        'attributionTopSafeClearance': widget.attributionTopSafeClearance,
       'icons': initialIcons,
       'markers': initialMarkers,
       'polylines': initialPolylines,
@@ -391,6 +397,8 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
       if (prev.mapStyle != next.mapStyle) 'mapStyle': next.mapStyle.name,
       if (prev.attributionBottomInset != next.attributionBottomInset)
         'attributionBottomInset': next.attributionBottomInset,
+      if (prev.attributionTopSafeClearance != next.attributionTopSafeClearance)
+        'attributionTopSafeClearance': next.attributionTopSafeClearance ?? -1.0,
     };
   }
 
@@ -946,6 +954,7 @@ class _OptionsRenderSnapshot {
   final bool showTraffic;
   final MapStyle mapStyle;
   final double attributionBottomInset;
+  final double? attributionTopSafeClearance;
 
   const _OptionsRenderSnapshot({
     required this.isDark,
@@ -953,6 +962,7 @@ class _OptionsRenderSnapshot {
     required this.showTraffic,
     required this.mapStyle,
     required this.attributionBottomInset,
+    required this.attributionTopSafeClearance,
   });
 
   factory _OptionsRenderSnapshot.fromWidget(_AppleMapPlatformWidget w) {
@@ -962,6 +972,7 @@ class _OptionsRenderSnapshot {
       showTraffic: w.showTraffic,
       mapStyle: w.mapStyle,
       attributionBottomInset: w.attributionBottomInset,
+      attributionTopSafeClearance: w.attributionTopSafeClearance,
     );
   }
 
@@ -973,7 +984,8 @@ class _OptionsRenderSnapshot {
         other.myLocationEnabled == myLocationEnabled &&
         other.showTraffic == showTraffic &&
         other.mapStyle == mapStyle &&
-        other.attributionBottomInset == attributionBottomInset;
+        other.attributionBottomInset == attributionBottomInset &&
+        other.attributionTopSafeClearance == attributionTopSafeClearance;
   }
 
   @override
@@ -983,6 +995,7 @@ class _OptionsRenderSnapshot {
         showTraffic,
         mapStyle,
         attributionBottomInset,
+        attributionTopSafeClearance,
       );
 }
 

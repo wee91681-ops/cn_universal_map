@@ -34,6 +34,7 @@ abstract class MapSDKAdapter {
     bool showTraffic = false,
     MapStyle mapStyle = MapStyle.standard,
     double attributionBottomInset = 0.0,
+    double? attributionTopSafeClearance,
     UniversalMapController? controller,
     bool isDark = false,
   });

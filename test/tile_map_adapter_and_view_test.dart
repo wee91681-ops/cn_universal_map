@@ -344,5 +344,77 @@ void main() {
         expect(generator.cacheLength, equals(2));
       });
     });
+
+    testWidgets(
+      'TileMapAdapter 窗口尺寸变化触发 onCameraMoveEnd 且矮窗 fitBounds 钳制 padding 不丢失终点',
+      (WidgetTester tester) async {
+        final controller = UniversalMapController();
+        final spyProvider = _MemoryTestTileProvider();
+        final tileConfig = TileSourceConfig(
+          baseUrlTemplate: 'https://tiles.example.com/{z}/{x}/{y}.png',
+          coordSystem: TileCoordSystem.wgs84,
+          tileProviderOverride: spyProvider,
+        );
+
+        final moveEvents = <CameraPosition>[];
+        final moveEndEvents = <CameraPosition>[];
+
+        Widget buildSized(double width, double height) {
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: width,
+                height: height,
+                child: UniversalMapView(
+                  controller: controller,
+                  tileSourceConfig: tileConfig,
+                  initialCameraPosition: const CameraPosition(
+                    target: LatLng(30.6500, 104.0600),
+                    zoom: 14.0,
+                  ),
+                  onCameraMove: moveEvents.add,
+                  onCameraMoveEnd: moveEndEvents.add,
+                ),
+              ),
+            ),
+          );
+        }
+
+        await tester.pumpWidget(buildSized(390, 844));
+        await tester.pump();
+        moveEvents.clear();
+        moveEndEvents.clear();
+
+        // 1. 窗口尺寸缩小时必须收到非手势的 onCameraMove 与 onCameraMoveEnd
+        await tester.pumpWidget(buildSized(180, 110));
+        await tester.pump();
+        expect(moveEvents, isNotEmpty);
+        expect(moveEndEvents, isNotEmpty);
+        expect(moveEndEvents.last.hasGesture, isFalse);
+
+        // 2. 在矮窗口 (180x110) 传入超过视口高度的 padding (top=80, bottom=80)，
+        // 钳制逻辑应避免异常退化为只看起点，中心应落在起终点之间
+        moveEndEvents.clear();
+        const start = LatLng(30.6000, 104.0000);
+        const end = LatLng(30.7000, 104.1000);
+        await controller.fitBounds(
+          points: const [start, end],
+          padding: const EdgeInsets.all(80),
+          maxZoom: 16.0,
+          animated: false,
+        );
+        await tester.pump();
+        expect(moveEndEvents, isNotEmpty);
+        final center = moveEndEvents.last.target;
+        expect(center.latitude, greaterThan(30.62));
+        expect(center.latitude, lessThan(30.68));
+        expect(center.longitude, greaterThan(104.02));
+        expect(center.longitude, lessThan(104.08));
+
+        controller.dispose();
+      },
+    );
   });
 }

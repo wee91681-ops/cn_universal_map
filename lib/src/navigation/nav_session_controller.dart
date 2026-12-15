@@ -164,16 +164,27 @@ class NavSessionController
   }
 
   /// 动态更新顶底悬浮面板遮挡高度（无需重建 `UniversalMapView`）。
+  ///
+  /// 当窗口尺寸本身变化但顶底遮挡高度数值未变时，传 [forceRefresh] = `true` 可立即补发一帧
+  /// 导航跟车相机以按新视口高度重算前瞻偏移。
   void updateViewportObstructions({
     double? topObstructionPx,
     double? bottomObstructionPx,
+    bool forceRefresh = false,
   }) {
     if (_isDisposed) return;
-    if (topObstructionPx != null) this.topObstructionPx = topObstructionPx;
-    if (bottomObstructionPx != null) {
-      this.bottomObstructionPx = bottomObstructionPx;
+    var changed = false;
+    if (topObstructionPx != null && this.topObstructionPx != topObstructionPx) {
+      this.topObstructionPx = topObstructionPx;
+      changed = true;
     }
-    if (_isSessionActive &&
+    if (bottomObstructionPx != null &&
+        this.bottomObstructionPx != bottomObstructionPx) {
+      this.bottomObstructionPx = bottomObstructionPx;
+      changed = true;
+    }
+    if ((changed || forceRefresh) &&
+        _isSessionActive &&
         value.isFollowingCamera &&
         value.isAppInForeground) {
       _dispatchRenderFrame(immediate: false);

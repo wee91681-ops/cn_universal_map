@@ -49,6 +49,9 @@ class UniversalMapView extends StatefulWidget {
   /// 静态法律水印安全底边距（仅用于全屏地图 + 底部常驻抽屉场景合规避让，不随瞬时 moveCamera 抖动）。
   final double attributionBottomInset;
 
+  /// 可选顶部安全净空（供 iOS 原生 `layoutMargins` 上界钳制与 Dart `computeBottomSafeMetrics` 严格对齐）。
+  final double? attributionTopSafeClearance;
+
   /// 可选地图控制器。
   final UniversalMapController? controller;
 
@@ -79,6 +82,7 @@ class UniversalMapView extends StatefulWidget {
     this.mapStyle = MapStyle.standard,
     this.isDark = false,
     this.attributionBottomInset = 0.0,
+    this.attributionTopSafeClearance,
     this.controller,
     this.enginePreference,
     this.tileSourceConfig,
@@ -164,6 +168,7 @@ class _UniversalMapViewState extends State<UniversalMapView> {
       showTraffic: widget.showTraffic,
       mapStyle: widget.mapStyle,
       attributionBottomInset: widget.attributionBottomInset,
+      attributionTopSafeClearance: widget.attributionTopSafeClearance,
       controller: widget.controller,
       isDark: widget.isDark,
     );

@@ -82,6 +82,7 @@ class UniversalMapController implements NavMapRenderer {
     required double bottomPanelHeight,
     double? stageHeight,
     double topSafeClearance = 96.0,
+    double bottomSafeInset = 0.0,
     double attributionGap = 4.0,
     double controlsGap = 10.0,
   }) =>
@@ -89,6 +90,7 @@ class UniversalMapController implements NavMapRenderer {
         bottomPanelHeight: bottomPanelHeight,
         stageHeight: stageHeight,
         topSafeClearance: topSafeClearance,
+        bottomSafeInset: bottomSafeInset,
         attributionGap: attributionGap,
         controlsGap: controlsGap,
       );
@@ -98,6 +100,7 @@ class UniversalMapController implements NavMapRenderer {
     required double bottomPanelHeight,
     double? stageHeight,
     double topSafeClearance = 96.0,
+    double bottomSafeInset = 0.0,
     double attributionGap = 4.0,
     double controlsGap = 10.0,
     required double controlHeight,
@@ -107,6 +110,7 @@ class UniversalMapController implements NavMapRenderer {
         bottomPanelHeight: bottomPanelHeight,
         stageHeight: stageHeight,
         topSafeClearance: topSafeClearance,
+        bottomSafeInset: bottomSafeInset,
         attributionGap: attributionGap,
         controlsGap: controlsGap,
         controlHeight: controlHeight,
@@ -371,12 +375,15 @@ class UniversalMapController implements NavMapRenderer {
     required Size viewportSize,
     double topObstruction = 0.0,
     double bottomObstruction = 0.0,
+    double leftObstruction = 0.0,
+    double rightObstruction = 0.0,
     Iterable<MapPolyline> polylines = const [],
     Iterable<MapFramingPolyline>? weightedPolylines,
     Iterable<MapMarker> markers = const [],
     Iterable<MapFramingMarker>? weightedMarkers,
     List<Rect> obstacles = const [],
     double minStageHeight = 120.0,
+    double minStageWidth = 120.0,
     double minContextSpanMeters = 250.0,
     bool animated = true,
   }) async {
@@ -395,10 +402,13 @@ class UniversalMapController implements NavMapRenderer {
       viewportSize: viewportSize,
       topObstruction: topObstruction,
       bottomObstruction: bottomObstruction,
+      leftObstruction: leftObstruction,
+      rightObstruction: rightObstruction,
       polylines: resolvedPolylines,
       markers: resolvedMarkers,
       obstacles: obstacles,
       minStageHeight: minStageHeight,
+      minStageWidth: minStageWidth,
       minContextSpanMeters: minContextSpanMeters,
     );
     if (solution == null) return null;
@@ -421,13 +431,18 @@ class UniversalMapController implements NavMapRenderer {
     required Size viewportSize,
     double topObstruction = 0.0,
     double bottomPanelHeight = 0.0,
+    double leftObstruction = 0.0,
+    double rightObstruction = 0.0,
+    double bottomSafeInset = 0.0,
     double? bottomMetricsTopClearance,
     int rightToolbarButtonCount = 0,
+    double rightToolbarButtonSize = 44.0,
     double focusToggleWidth = 152.0,
     double focusToggleHeight = 40.0,
     List<Rect> extraObstacles = const [],
     bool? useFocusPrimaryOnlyOverride,
     double minStageHeight = 120.0,
+    double minStageWidth = 120.0,
     double minContextSpanMeters = 250.0,
     bool animated = true,
   }) async {
@@ -438,18 +453,23 @@ class UniversalMapController implements NavMapRenderer {
       bottomPanelHeight: bottomPanelHeight,
       stageHeight: viewportSize.height > 0 ? viewportSize.height : null,
       topSafeClearance: metricsTopClearance,
+      bottomSafeInset: bottomSafeInset,
     );
     final toolbarLayout = computeFloatingControlLayout(
       bottomPanelHeight: bottomPanelHeight,
       stageHeight: viewportSize.height > 0 ? viewportSize.height : null,
       topSafeClearance: metricsTopClearance,
-      controlHeight:
-          MapCapabilities.rightToolbarHeightForCount(rightToolbarButtonCount),
+      bottomSafeInset: bottomSafeInset,
+      controlHeight: MapCapabilities.rightToolbarHeightForCount(
+        rightToolbarButtonCount,
+        buttonSize: rightToolbarButtonSize,
+      ),
     );
     final pillLayout = computeFloatingControlLayout(
       bottomPanelHeight: bottomPanelHeight,
       stageHeight: viewportSize.height > 0 ? viewportSize.height : null,
       topSafeClearance: metricsTopClearance,
+      bottomSafeInset: bottomSafeInset,
       controlHeight: focusToggleHeight,
     );
 
@@ -458,9 +478,12 @@ class UniversalMapController implements NavMapRenderer {
       viewportSize: viewportSize,
       topObstruction: topObstruction,
       bottomObstruction: bottomMetrics.cameraBottomObstruction,
+      leftObstruction: leftObstruction,
+      rightObstruction: rightObstruction,
       rightToolbarBottomOffset: toolbarLayout.bottomOffset,
       rightToolbarButtonCount:
           toolbarLayout.isVisible ? rightToolbarButtonCount : 0,
+      rightToolbarButtonSize: rightToolbarButtonSize,
       focusToggleBottomOffset: pillLayout.bottomOffset,
       focusToggleWidth: focusToggleWidth,
       focusToggleHeight: pillLayout.isVisible ? focusToggleHeight : 0.0,
@@ -468,6 +491,7 @@ class UniversalMapController implements NavMapRenderer {
       userPrimaryOnlyOverride:
           useFocusPrimaryOnlyOverride ?? _focusPrimaryOnlyOverride,
       minStageHeight: minStageHeight,
+      minStageWidth: minStageWidth,
       minContextSpanMeters: minContextSpanMeters,
     );
 

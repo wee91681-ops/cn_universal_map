@@ -268,6 +268,142 @@ void main() {
       expect(far.showFocusToggle, isTrue);
       expect(far.preferPrimaryRouteByDefault, isTrue);
     });
+
+    test('折线中间线段穿障碍（无顶点在障碍内）时零损平移逃逸不降 zoom', () {
+      const viewport = Size(393, 852);
+      const topObs = 96.0;
+      const bottomObs = 300.0;
+      // 短水平折线，两端点左右远离障碍，仅中间线段横穿中央障碍盒
+      const polyline = MapFramingPolyline(
+        points: [
+          LatLng(30.9768, 104.2740),
+          LatLng(30.9768, 104.2900),
+        ],
+        strokeWidth: 6.0,
+      );
+
+      final baseline = MapCameraFramingSolver.solve(
+        viewportSize: viewport,
+        topObstruction: topObs,
+        bottomObstruction: bottomObs,
+        polylines: const [polyline],
+      );
+      expect(baseline, isNotNull);
+
+      final midScreen = MapCameraFramingSolver.projectToScreen(
+        point: const LatLng(30.9768, 104.2820),
+        cameraCenter: baseline!.targetCenter,
+        zoom: baseline.targetZoom,
+        viewportSize: viewport,
+      );
+      // 放在折线正中（不包含任何端点）的 40x40 障碍
+      final midObstacle = Rect.fromCenter(
+        center: midScreen,
+        width: 40.0,
+        height: 40.0,
+      );
+
+      final avoided = MapCameraFramingSolver.solve(
+        viewportSize: viewport,
+        topObstruction: topObs,
+        bottomObstruction: bottomObs,
+        polylines: const [polyline],
+        obstacles: [midObstacle],
+      );
+      expect(avoided, isNotNull);
+      expect(avoided!.avoidedObstacle, isTrue);
+      // 垂直余量充足时必须零损平移逃逸，zoom 与无障碍基准一致
+      expect(avoided.targetZoom, closeTo(baseline.targetZoom, 1e-6));
+
+      final shiftedMid = MapCameraFramingSolver.projectToScreen(
+        point: const LatLng(30.9768, 104.2820),
+        cameraCenter: avoided.targetCenter,
+        zoom: avoided.targetZoom,
+        viewportSize: viewport,
+      );
+      expect(midObstacle.inflate(3.0).contains(shiftedMid), isFalse);
+    });
+
+    test('双侧多障碍同时碰撞时通过联合收缩框得到无碰撞解', () {
+      const viewport = Size(393, 852);
+      const topObs = 96.0;
+      const bottomObs = 290.0;
+      const leftPin = LatLng(30.9700, 104.2600);
+      const rightPin = LatLng(30.9700, 104.3050);
+
+      const leftObs = Rect.fromLTWH(14, 460, 140, 88);
+      final rightObs = Rect.fromLTWH(viewport.width - 14 - 88, 460, 88, 120);
+
+      final sol = MapCameraFramingSolver.solve(
+        viewportSize: viewport,
+        topObstruction: topObs,
+        bottomObstruction: bottomObs,
+        markers: const [
+          MapFramingMarker(
+            position: leftPin,
+            width: 48,
+            height: 48,
+            anchor: Offset(0.5, 0.5),
+          ),
+          MapFramingMarker(
+            position: rightPin,
+            width: 48,
+            height: 48,
+            anchor: Offset(0.5, 0.5),
+          ),
+        ],
+        obstacles: [leftObs, rightObs],
+      );
+
+      expect(sol, isNotNull);
+      final pL = MapCameraFramingSolver.projectToScreen(
+        point: leftPin,
+        cameraCenter: sol!.targetCenter,
+        zoom: sol.targetZoom,
+        viewportSize: viewport,
+      );
+      final pR = MapCameraFramingSolver.projectToScreen(
+        point: rightPin,
+        cameraCenter: sol.targetCenter,
+        zoom: sol.targetZoom,
+        viewportSize: viewport,
+      );
+      final rectL = Rect.fromCenter(center: pL, width: 48, height: 48);
+      final rectR = Rect.fromCenter(center: pR, width: 48, height: 48);
+      expect(rectL.overlaps(leftObs), isFalse);
+      expect(rectL.overlaps(rightObs), isFalse);
+      expect(rectR.overlaps(leftObs), isFalse);
+      expect(rectR.overlaps(rightObs), isFalse);
+    });
+
+    test('leftObstruction/rightObstruction 与 bottomSafeInset 安全区几何严格生效', () {
+      const viewport = Size(844, 390); // 横屏带刘海
+      final sol = MapCameraFramingSolver.solve(
+        viewportSize: viewport,
+        topObstruction: 20,
+        bottomObstruction: 40,
+        leftObstruction: 59,
+        rightObstruction: 59,
+        markers: const [
+          MapFramingMarker(position: LatLng(30.9768, 104.2824)),
+          MapFramingMarker(position: LatLng(30.9768, 104.3124)),
+        ],
+      );
+      expect(sol, isNotNull);
+      expect(sol!.safeContentRect.left, greaterThan(59.0));
+      expect(sol.safeContentRect.right, lessThan(viewport.width - 59.0));
+
+      final appleMetrics = MapCapabilities.appleMapKit.computeBottomSafeMetrics(
+        bottomPanelHeight: 0.0,
+        bottomSafeInset: 34.0,
+        stageHeight: 852.0,
+      );
+      expect(appleMetrics.attributionBottomInset, greaterThanOrEqualTo(34.0));
+      expect(
+        appleMetrics.floatingControlsBottom,
+        closeTo(appleMetrics.attributionBottomInset + 34.0 + 10.0, 1e-6),
+      );
+    });
   });
 
   group('UniversalMapController.frameScene 与 resolveViewportBounds 集成单测', () {

@@ -653,8 +653,11 @@ final class AppleMapOverlayManager {
         let nextScale: MKZoomScale?
         if mapView.camera.pitch > 5.0,
            mapView.bounds.width > 1.0,
-           mapView.visibleMapRect.size.width > 1.0 {
-            nextScale = MKZoomScale(mapView.bounds.width / CGFloat(mapView.visibleMapRect.size.width))
+           mapView.bounds.height > 1.0 {
+            // 使用与航向无关的水平中线反投缩放级换算 MKZoomScale，避免 3D 转弯 45° 时轴对齐 visibleMapRect 膨胀导致线宽跳变与全线重绘
+            let zoom = AppleMapCameraHelper.currentZoom(for: mapView)
+            let worldPx = 256.0 * pow(2.0, zoom)
+            nextScale = MKZoomScale(worldPx / MKMapSize.world.width)
         } else {
             nextScale = nil
         }

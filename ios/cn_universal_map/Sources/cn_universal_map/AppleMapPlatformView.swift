@@ -297,6 +297,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     private var currentMapStyle: String = "standard"
     private var currentShowTraffic: Bool = false
     private var currentAttributionBottomInset: Double?
+    private var currentAttributionTopSafeClearance: Double?
 
     /// 三路相机变更来源追踪：严格隔离用户手势（user）、编程接口（api）与系统自发变更（system）。
     private var isInvokingProgrammaticAPI = false
@@ -473,22 +474,54 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                 if case .navigationFollowing = cameraOwnership { return true }
                 return ctx.mapView.camera.pitch > 0.1
             }()
+            if is3DCamera {
+                performProgrammaticMove {
+                    AppleMapCameraHelper.preserve3DCameraAcrossLayoutChange(on: ctx.mapView) {
+                        ctx.mapView.frame = newBounds
+                        syncStoredOptions(
+                            to: ctx.mapView,
+                            forceSyncConfiguration: false,
+                            preserveCameraOnMarginChange: false
+                        )
+                        ctx.mapView.layoutIfNeeded()
+                    }
+                }
+                ctx.overlayManager.syncCamera3DZoomScale(for: ctx.mapView)
+                ctx.lastAppliedSize = newBounds.size
+                mountedContext = ctx
+                return
+            }
+
             ctx.mapView.frame = newBounds
             syncStoredOptions(
                 to: ctx.mapView,
                 forceSyncConfiguration: false,
-                preserveCameraOnMarginChange: is3DCamera
+                preserveCameraOnMarginChange: false
             )
             ctx.mapView.layoutIfNeeded()
             ctx.lastAppliedSize = newBounds.size
             mountedContext = ctx
 
-            guard !hasActiveUserMapGesture(), apiTransitionDepth == 0 else {
+            guard !hasActiveUserMapGesture() else {
                 return
             }
 
             switch cameraOwnership {
-            case let .guarding(spec, _, corrections):
+            case let .animatingApi(spec, corrections):
+                // 编程移图飞行中发生窗口 resize：按新 bounds 立即无动画落位并更新守卫，避免目标视口漂移
+                apiTransitionSeq &+= 1
+                performProgrammaticMove {
+                    spec.apply(to: ctx.mapView, animated: false)
+                }
+                let refreshed = AppliedCameraSnapshot.capture(from: ctx.mapView)
+                cameraOwnership = .guarding(
+                    spec: spec,
+                    applied: refreshed,
+                    corrections: corrections
+                )
+                debugLog("[Lifecycle] Resized during animatingApi (\(newBounds.width)x\(newBounds.height)), reapplied spec zoom=\(refreshed.zoom)")
+
+            case let .guarding(spec, _, corrections) where apiTransitionDepth == 0:
                 performProgrammaticMove {
                     spec.apply(to: ctx.mapView, animated: false)
                 }
@@ -500,7 +533,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                 )
                 debugLog("[Lifecycle] Resized in guarding state (\(newBounds.width)x\(newBounds.height)), refreshed zoom=\(refreshed.zoom)")
 
-            case .userControlled where ctx.mapView.camera.pitch <= 0.1:
+            case .userControlled where apiTransitionDepth == 0 && ctx.mapView.camera.pitch <= 0.1:
                 performProgrammaticMove {
                     AppleMapCameraHelper.moveCamera(
                         on: ctx.mapView,
@@ -514,7 +547,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     )
                 }
 
-            case .navigationFollowing, .userControlled, .animatingApi:
+            case .navigationFollowing, .guarding, .userControlled:
                 break
             }
             return
@@ -928,6 +961,9 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         if let bottomInset = (args["attributionBottomInset"] as? NSNumber)?.doubleValue {
             currentAttributionBottomInset = bottomInset
         }
+        if let topClearance = (args["attributionTopSafeClearance"] as? NSNumber)?.doubleValue {
+            currentAttributionTopSafeClearance = topClearance >= 0.0 ? topClearance : nil
+        }
 
         var configChanged = false
         if let showTraffic = args["showTraffic"] as? Bool, showTraffic != currentShowTraffic {
@@ -964,9 +1000,18 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         let safeTop = max(0.0, containerView.safeAreaInsets.top)
         let safeBottom = max(0.0, containerView.safeAreaInsets.bottom)
         let requestedBottom = max(0.0, CGFloat(currentAttributionBottomInset ?? 0.0))
-        let maxSafeBottom = mapView.bounds.height > 1.0
-            ? max(safeBottom, mapView.bounds.height - safeTop - 96.0)
-            : requestedBottom
+        let maxSafeBottom: CGFloat
+        if mapView.bounds.height > 1.0 {
+            if let topClearance = currentAttributionTopSafeClearance {
+                let effectiveTop = max(safeTop, CGFloat(topClearance))
+                let attributionBandHeight: CGFloat = 34.0
+                maxSafeBottom = max(safeBottom, mapView.bounds.height - effectiveTop - attributionBandHeight)
+            } else {
+                maxSafeBottom = max(safeBottom, mapView.bounds.height - safeTop - 96.0)
+            }
+        } else {
+            maxSafeBottom = requestedBottom
+        }
         let effectiveBottom = min(max(requestedBottom, safeBottom), maxSafeBottom)
         let targetMargins = UIEdgeInsets(top: 0, left: 0, bottom: effectiveBottom, right: 0)
         if mapView.layoutMargins != targetMargins {

@@ -58,6 +58,7 @@ class TileMapAdapter extends MapSDKAdapter {
     bool showTraffic = false,
     MapStyle mapStyle = MapStyle.standard,
     double attributionBottomInset = 0.0,
+    double? attributionTopSafeClearance,
     UniversalMapController? controller,
     bool isDark = false,
   }) {
@@ -788,11 +789,17 @@ class _TileMapWidgetState extends State<_TileMapWidget>
       hasGesture: hasGesture,
     );
 
+    final isRealSizeChange = event is fmap.MapEventNonRotatedSizeChange &&
+        event.oldCamera.nonRotatedSize.width > 0 &&
+        event.oldCamera.nonRotatedSize.height > 0 &&
+        event.oldCamera.nonRotatedSize != event.camera.nonRotatedSize;
+
     if (event is fmap.MapEventMove ||
         event is fmap.MapEventFlingAnimation ||
         event is fmap.MapEventRotate ||
         event is fmap.MapEventDoubleTapZoom ||
-        event is fmap.MapEventScrollWheelZoom) {
+        event is fmap.MapEventScrollWheelZoom ||
+        isRealSizeChange) {
       widget.onCameraMove?.call(pos);
     }
 
@@ -800,7 +807,8 @@ class _TileMapWidgetState extends State<_TileMapWidget>
         event is fmap.MapEventFlingAnimationNotStarted ||
         event is fmap.MapEventRotateEnd ||
         event is fmap.MapEventDoubleTapZoomEnd ||
-        event is fmap.MapEventScrollWheelZoom) {
+        event is fmap.MapEventScrollWheelZoom ||
+        isRealSizeChange) {
       _scheduleCameraMoveEnd(pos);
     }
   }
@@ -2081,10 +2089,11 @@ class _TileMapControllerBackend implements NavigationControllerBackend {
       }
       final displayPoints = points.map(_toDisplay).toList(growable: false);
       final bounds = fmap.LatLngBounds.fromPoints(displayPoints);
+      final safePadding = _clampPaddingForViewport(padding);
       mapController.fitCamera(
         fmap.CameraFit.bounds(
           bounds: bounds,
-          padding: padding,
+          padding: safePadding,
           maxZoom: maxZoom,
         ),
       );
@@ -2097,6 +2106,37 @@ class _TileMapControllerBackend implements NavigationControllerBackend {
         animated: animated,
       );
     }
+  }
+
+  /// 按当前视口尺寸等比钳制 `fitBounds` 边距，确保留出至少 32dp 可用宽高，
+  /// 防止矮窗口或窄分屏下 `flutter_map` 因 `padding >= viewport` 抛异常而退化丢失终点。
+  EdgeInsets _clampPaddingForViewport(EdgeInsets padding) {
+    final size = mapController.camera.nonRotatedSize;
+    if (size.width <= 0 || size.height <= 0) return padding;
+    const minUsableExtent = 32.0;
+    final maxH = math.max(0.0, size.width - minUsableExtent);
+    final maxV = math.max(0.0, size.height - minUsableExtent);
+
+    var left = math.max(0.0, padding.left);
+    var right = math.max(0.0, padding.right);
+    var top = math.max(0.0, padding.top);
+    var bottom = math.max(0.0, padding.bottom);
+
+    final totalH = left + right;
+    if (totalH > maxH && totalH > 0) {
+      final scale = maxH / totalH;
+      left *= scale;
+      right *= scale;
+    }
+
+    final totalV = top + bottom;
+    if (totalV > maxV && totalV > 0) {
+      final scale = maxV / totalV;
+      top *= scale;
+      bottom *= scale;
+    }
+
+    return EdgeInsets.fromLTRB(left, top, right, bottom);
   }
 
   @override

@@ -132,28 +132,39 @@ class MapCapabilities {
   }
 
   /// 基于业务底部面板顶边高度 [bottomPanelHeight]，按当前引擎版权保护带统一换算安全区。
+  ///
+  /// [bottomSafeInset] 为容器自身底部系统安全区（如 Home Indicator），用于与 iOS 原生
+  /// `safeAreaInsets.bottom` 兜底严格对齐，避免宽屏/无底栏场景下水印被系统抬高后压住悬浮控件。
   MapBottomSafeMetrics computeBottomSafeMetrics({
     required double bottomPanelHeight,
     double? stageHeight,
     double topSafeClearance = 96.0,
+    double bottomSafeInset = 0.0,
     double attributionGap = 4.0,
     double controlsGap = 10.0,
   }) {
     final panel = math.max(0.0, bottomPanelHeight);
+    final safeBottom = math.max(0.0, bottomSafeInset);
+    final effectivePanel = math.max(panel, safeBottom);
     final hasBand = attributionBandHeight > 0.0;
     final maxInset = (stageHeight != null && stageHeight > 0.0)
-        ? math.max(0.0, stageHeight - topSafeClearance - attributionBandHeight)
+        ? math.max(
+            safeBottom,
+            stageHeight - topSafeClearance - attributionBandHeight,
+          )
         : double.infinity;
-    final rawInset = hasBand ? (panel + attributionGap) : panel;
+    final rawInset = hasBand
+        ? math.max(panel + attributionGap, safeBottom)
+        : effectivePanel;
     final inset = rawInset.clamp(0.0, maxInset).toDouble();
     final controlsBottom = hasBand
         ? (inset + attributionBandHeight + controlsGap)
-        : (panel + controlsGap);
+        : (effectivePanel + controlsGap);
     final cameraObstruction = hasBand
-        ? math.max(panel, inset + attributionBandHeight)
-        : panel;
+        ? math.max(effectivePanel, inset + attributionBandHeight)
+        : effectivePanel;
     return MapBottomSafeMetrics(
-      bottomPanelHeight: panel,
+      bottomPanelHeight: effectivePanel,
       attributionBandHeight: attributionBandHeight,
       attributionBottomInset: inset,
       floatingControlsBottom: controlsBottom,
@@ -179,6 +190,7 @@ class MapCapabilities {
     required double bottomPanelHeight,
     double? stageHeight,
     double topSafeClearance = 96.0,
+    double bottomSafeInset = 0.0,
     double attributionGap = 4.0,
     double controlsGap = 10.0,
     required double controlHeight,
@@ -188,6 +200,7 @@ class MapCapabilities {
       bottomPanelHeight: bottomPanelHeight,
       stageHeight: stageHeight,
       topSafeClearance: topSafeClearance,
+      bottomSafeInset: bottomSafeInset,
       attributionGap: attributionGap,
       controlsGap: controlsGap,
     );
