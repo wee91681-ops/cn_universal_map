@@ -237,13 +237,16 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
 
         let roadWidth = MKRoadWidthAtZoomScale(effectiveZoomScale)
         let rawLineWidth = lineWidthScreenPt / effectiveZoomScale
+        let borderRatio = lineWidthScreenPt > 1e-6 ? (borderWidthScreenPt * 2.0 / lineWidthScreenPt) : 0.0
         // 中高缩放层级（导航/街道级）在 [0.03125, 0.0625] 区间平滑过渡至系统路宽钳制；
-        // 3D 倾斜导航时所有瓦片共享同一 effectiveZoomScale，彻底消除瓦片 LOD 交界处线宽跳变
+        // 按含边框总宽执行 [0.45x, 0.85x] 路宽钳制，避免外边框叠加后在支路上压过路面
         let scaledLineWidth: CGFloat
         if effectiveZoomScale > 0.03125 && roadWidth > 0.1 {
-            let minW = roadWidth * 0.65
-            let maxW = roadWidth * 1.15
-            let clampedW = min(max(rawLineWidth, minW), maxW)
+            let rawTotalWidth = rawLineWidth * (1.0 + borderRatio)
+            let minTotalW = roadWidth * 0.45
+            let maxTotalW = roadWidth * 0.85
+            let clampedTotalW = min(max(rawTotalWidth, minTotalW), maxTotalW)
+            let clampedW = clampedTotalW / (1.0 + borderRatio)
             let tRaw = min(max((effectiveZoomScale - 0.03125) / 0.03125, 0.0), 1.0)
             let blend = tRaw * tRaw * (3.0 - 2.0 * tRaw)
             scaledLineWidth = rawLineWidth + (clampedW - rawLineWidth) * blend
