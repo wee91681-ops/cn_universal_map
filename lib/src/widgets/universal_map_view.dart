@@ -143,8 +143,19 @@ class _UniversalMapViewState extends State<UniversalMapView> {
       polylines: widget.polylines,
       circles: widget.circles,
       polygons: widget.polygons,
-      onCameraMove: widget.onCameraMove,
-      onCameraMoveEnd: widget.onCameraMoveEnd,
+      onCameraMove: (widget.onCameraMove != null || widget.controller != null)
+          ? (pos) {
+              widget.controller?.handleCameraMove(pos);
+              widget.onCameraMove?.call(pos);
+            }
+          : null,
+      onCameraMoveEnd:
+          (widget.onCameraMoveEnd != null || widget.controller != null)
+          ? (pos) {
+              widget.controller?.handleCameraMove(pos);
+              widget.onCameraMoveEnd?.call(pos);
+            }
+          : null,
       onTap: widget.onTap,
       onClusterTap: widget.onClusterTap,
       onMapReady: widget.onMapReady,

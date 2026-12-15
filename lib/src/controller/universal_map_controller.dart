@@ -38,6 +38,15 @@ class UniversalMapController implements NavMapRenderer {
   /// 与 `_pendingCameraCommand` 物理隔离的未挂载态最新导航帧快照。
   NavigationFrameUpdate? _pendingNavigationFrame;
 
+  /// 用户手势接管锁（用户主动拖放地图后置 true，防止抽屉停稳/接口刷新强抢镜头）。
+  bool _hasUserMovedCamera = false;
+
+  /// 主次双层焦点模式的用户手动覆盖值（`true` 仅主体、`false` 全览、`null` 自动）。
+  bool? _focusPrimaryOnlyOverride;
+
+  /// 最近一次编程式相机调度时间戳（用于过滤动画期间平台层回传的伪手势）。
+  DateTime? _lastProgrammaticMoveAt;
+
   final StreamController<int> _takeoverController =
       StreamController<int>.broadcast();
 
@@ -83,6 +92,67 @@ class UniversalMapController implements NavMapRenderer {
         attributionGap: attributionGap,
         controlsGap: controlsGap,
       );
+
+  /// 计算悬浮控件在底部面板抬高逼近 [topSafeClearance] 时的安全底边距与渐隐透明度。
+  MapFloatingControlLayout computeFloatingControlLayout({
+    required double bottomPanelHeight,
+    double? stageHeight,
+    double topSafeClearance = 96.0,
+    double attributionGap = 4.0,
+    double controlsGap = 10.0,
+    required double controlHeight,
+    double fadeRangePx = 36.0,
+  }) =>
+      capabilities.computeFloatingControlLayout(
+        bottomPanelHeight: bottomPanelHeight,
+        stageHeight: stageHeight,
+        topSafeClearance: topSafeClearance,
+        attributionGap: attributionGap,
+        controlsGap: controlsGap,
+        controlHeight: controlHeight,
+        fadeRangePx: fadeRangePx,
+      );
+
+  /// 用户是否已手动移动过地图（此时不应由抽屉停稳等被动事件强抢相机）。
+  bool get hasUserMovedCamera => _hasUserMovedCamera;
+
+  /// 主次双层焦点模式的用户手动覆盖值。
+  bool? get focusPrimaryOnlyOverride => _focusPrimaryOnlyOverride;
+
+  /// 标记即将发生编程式相机移动，开启防伪手势保护窗口。
+  void markProgrammaticCameraMove() {
+    _lastProgrammaticMoveAt = DateTime.now();
+  }
+
+  /// 处理平台回传的相机移动事件；若为用户真实手势且不在保护窗口内，则锁定被动重聚焦。
+  void handleCameraMove(
+    CameraPosition position, {
+    Duration programmaticGuard = const Duration(milliseconds: 380),
+  }) {
+    if (!position.hasGesture) return;
+    final last = _lastProgrammaticMoveAt;
+    if (last != null && DateTime.now().difference(last) < programmaticGuard) {
+      return;
+    }
+    _hasUserMovedCamera = true;
+  }
+
+  /// 解除用户手势锁（如点击定位回中或切换目标对象时调用）。
+  void resetUserCameraLock() {
+    _hasUserMovedCamera = false;
+  }
+
+  /// 设置用户手动切换的主次焦点覆盖状态，并同步解除手势锁以允许立即重聚焦。
+  void setFocusPrimaryOnlyOverride(bool? primaryOnly) {
+    _focusPrimaryOnlyOverride = primaryOnly;
+    _hasUserMovedCamera = false;
+  }
+
+  /// 清空焦点覆盖与手势锁（切换新任务/新对象时调用）。
+  void clearFocusOverride() {
+    _focusPrimaryOnlyOverride = null;
+    _hasUserMovedCamera = false;
+  }
 
   @override
   Stream<int> get onUserCameraTakeover => _takeoverController.stream;
@@ -203,6 +273,7 @@ class UniversalMapController implements NavMapRenderer {
     double topOverlayHeight = 0,
   }) {
     if (_isDisposed) return Future<void>.value();
+    markProgrammaticCameraMove();
     final backend = _backend;
     if (backend != null) {
       return backend.moveCamera(
@@ -238,6 +309,7 @@ class UniversalMapController implements NavMapRenderer {
     bool animated = true,
   }) {
     if (_isDisposed || points.isEmpty) return Future<void>.value();
+    markProgrammaticCameraMove();
 
     if (points.length == 1) {
       return moveCamera(
@@ -340,6 +412,77 @@ class UniversalMapController implements NavMapRenderer {
       bottomOverlayHeight: 0.0,
     );
     return solution;
+  }
+
+  /// 主次双层场景一键智能构图：
+  /// 自动联动底部面板安全区、悬浮控件退让可见性、焦点模式状态与障碍盒碰撞避让，并驱动相机就位。
+  Future<MapDualLayerFramingResult?> frameDualLayerScene({
+    required MapDualLayerScene scene,
+    required Size viewportSize,
+    double topObstruction = 0.0,
+    double bottomPanelHeight = 0.0,
+    double? bottomMetricsTopClearance,
+    int rightToolbarButtonCount = 0,
+    double focusToggleWidth = 152.0,
+    double focusToggleHeight = 40.0,
+    List<Rect> extraObstacles = const [],
+    bool? useFocusPrimaryOnlyOverride,
+    double minStageHeight = 120.0,
+    double minContextSpanMeters = 250.0,
+    bool animated = true,
+  }) async {
+    if (_isDisposed) return null;
+
+    final metricsTopClearance = bottomMetricsTopClearance ?? topObstruction;
+    final bottomMetrics = computeBottomSafeMetrics(
+      bottomPanelHeight: bottomPanelHeight,
+      stageHeight: viewportSize.height > 0 ? viewportSize.height : null,
+      topSafeClearance: metricsTopClearance,
+    );
+    final toolbarLayout = computeFloatingControlLayout(
+      bottomPanelHeight: bottomPanelHeight,
+      stageHeight: viewportSize.height > 0 ? viewportSize.height : null,
+      topSafeClearance: metricsTopClearance,
+      controlHeight:
+          MapCapabilities.rightToolbarHeightForCount(rightToolbarButtonCount),
+    );
+    final pillLayout = computeFloatingControlLayout(
+      bottomPanelHeight: bottomPanelHeight,
+      stageHeight: viewportSize.height > 0 ? viewportSize.height : null,
+      topSafeClearance: metricsTopClearance,
+      controlHeight: focusToggleHeight,
+    );
+
+    final result = MapCameraFramingSolver.composeDualLayer(
+      scene: scene,
+      viewportSize: viewportSize,
+      topObstruction: topObstruction,
+      bottomObstruction: bottomMetrics.cameraBottomObstruction,
+      rightToolbarBottomOffset: toolbarLayout.bottomOffset,
+      rightToolbarButtonCount:
+          toolbarLayout.isVisible ? rightToolbarButtonCount : 0,
+      focusToggleBottomOffset: pillLayout.bottomOffset,
+      focusToggleWidth: focusToggleWidth,
+      focusToggleHeight: pillLayout.isVisible ? focusToggleHeight : 0.0,
+      extraObstacles: extraObstacles,
+      userPrimaryOnlyOverride:
+          useFocusPrimaryOnlyOverride ?? _focusPrimaryOnlyOverride,
+      minStageHeight: minStageHeight,
+      minContextSpanMeters: minContextSpanMeters,
+    );
+
+    final sol = result.solution;
+    if (sol != null) {
+      await moveCamera(
+        target: sol.targetCenter,
+        zoom: sol.targetZoom,
+        resetRotation: true,
+        animated: animated,
+        topOverlayHeight: 0.0,
+        bottomOverlayHeight: 0.0,
+      );
+    }
+    return result;
   }
 
   /// 读取当前屏幕可视经纬度边界（优先通过引擎真实屏幕角点反投，未挂载时自动退回 Web Mercator 估算）。

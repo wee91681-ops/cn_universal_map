@@ -97,6 +97,60 @@ class MapRouteFocusEvaluation {
   });
 }
 
+/// 主次双层场景的焦点模式判定结果（供业务 UI 胶囊显隐与相机构图共享单一真相源）。
+@immutable
+class MapDualLayerFocusState {
+  final MapRouteFocusEvaluation evaluation;
+  final bool showFocusToggle;
+  final bool effectivePrimaryOnly;
+
+  const MapDualLayerFocusState({
+    required this.evaluation,
+    required this.showFocusToggle,
+    required this.effectivePrimaryOnly,
+  });
+}
+
+/// 主次双层场景构图描述（零业务语义：由宿主将订单/房源/行程映射为纯几何主次层）。
+@immutable
+class MapDualLayerScene {
+  final List<LatLng> primaryNodes;
+  final List<MapFramingPolyline> primaryPolylines;
+  final List<MapFramingMarker> primaryMarkers;
+  final LatLng? approachOrigin;
+  final MapFramingMarker? approachMarker;
+  final List<MapFramingPolyline> approachPolylines;
+  final double singleTargetToggleDistanceMeters;
+  final double multiNodeMinToggleDistanceMeters;
+
+  const MapDualLayerScene({
+    required this.primaryNodes,
+    this.primaryPolylines = const [],
+    this.primaryMarkers = const [],
+    this.approachOrigin,
+    this.approachMarker,
+    this.approachPolylines = const [],
+    this.singleTargetToggleDistanceMeters = 3000.0,
+    this.multiNodeMinToggleDistanceMeters = double.infinity,
+  });
+}
+
+/// 主次双层场景构图求解结果。
+@immutable
+class MapDualLayerFramingResult {
+  final MapFramingSolution? solution;
+  final MapRouteFocusEvaluation evaluation;
+  final bool showFocusToggle;
+  final bool effectivePrimaryOnly;
+
+  const MapDualLayerFramingResult({
+    required this.solution,
+    required this.evaluation,
+    required this.showFocusToggle,
+    required this.effectivePrimaryOnly,
+  });
+}
+
 /// 跨端统一的 Web Mercator 感知型地图相机智能构图求解器。
 ///
 /// 核心能力：
@@ -160,6 +214,7 @@ class MapCameraFramingSolver {
   static MapRouteFocusEvaluation evaluateFocus({
     required LatLng? approachOrigin,
     required List<LatLng> primaryNodes,
+    double singleTargetToggleDistanceMeters = 3000.0,
   }) {
     if (approachOrigin == null || primaryNodes.isEmpty) {
       return const MapRouteFocusEvaluation(
@@ -182,7 +237,7 @@ class MapCameraFramingSolver {
 
     if (primaryNodes.length < 2 || primarySpanMeters < 50.0) {
       return MapRouteFocusEvaluation(
-        showFocusToggle: approachMeters >= 3000.0,
+        showFocusToggle: approachMeters >= singleTargetToggleDistanceMeters,
         preferPrimaryRouteByDefault: false,
       );
     }
@@ -191,6 +246,117 @@ class MapCameraFramingSolver {
     return MapRouteFocusEvaluation(
       showFocusToggle: ratio > 3.0 && approachMeters >= 1800.0,
       preferPrimaryRouteByDefault: ratio > 5.0 && approachMeters >= 3500.0,
+    );
+  }
+
+  /// 统一解析主次双层场景下的焦点切换开关显隐与实际生效焦点模式。
+  static MapDualLayerFocusState resolveDualLayerFocus({
+    required List<LatLng> primaryNodes,
+    required LatLng? approachOrigin,
+    bool? userPrimaryOnlyOverride,
+    double singleTargetToggleDistanceMeters = 3000.0,
+    double multiNodeMinToggleDistanceMeters = 0.0,
+  }) {
+    final evaluation = evaluateFocus(
+      approachOrigin: approachOrigin,
+      primaryNodes: primaryNodes,
+      singleTargetToggleDistanceMeters: singleTargetToggleDistanceMeters,
+    );
+    final bool showFocusToggle;
+    if (approachOrigin == null || primaryNodes.isEmpty) {
+      showFocusToggle = false;
+    } else if (primaryNodes.length >= 2) {
+      showFocusToggle = evaluation.showFocusToggle ||
+          _approxDistanceMeters(approachOrigin, primaryNodes.first) >=
+              multiNodeMinToggleDistanceMeters;
+    } else {
+      showFocusToggle = evaluation.showFocusToggle;
+    }
+    final effectivePrimaryOnly = showFocusToggle
+        ? (userPrimaryOnlyOverride ?? evaluation.preferPrimaryRouteByDefault)
+        : false;
+    return MapDualLayerFocusState(
+      evaluation: evaluation,
+      showFocusToggle: showFocusToggle,
+      effectivePrimaryOnly: effectivePrimaryOnly,
+    );
+  }
+
+  /// 主次双层场景一键构图：自动评估全览/主体焦点态、拼装悬浮按钮与胶囊障碍盒并求解最优视角。
+  static MapDualLayerFramingResult composeDualLayer({
+    required MapDualLayerScene scene,
+    required Size viewportSize,
+    double topObstruction = 0.0,
+    double bottomObstruction = 0.0,
+    double rightToolbarBottomOffset = 0.0,
+    int rightToolbarButtonCount = 0,
+    double? focusToggleBottomOffset,
+    double focusToggleWidth = 152.0,
+    double focusToggleHeight = 40.0,
+    List<Rect> extraObstacles = const [],
+    bool? userPrimaryOnlyOverride,
+    double minStageHeight = 120.0,
+    double minContextSpanMeters = 250.0,
+  }) {
+    final focusState = resolveDualLayerFocus(
+      primaryNodes: scene.primaryNodes,
+      approachOrigin: scene.approachOrigin,
+      userPrimaryOnlyOverride: userPrimaryOnlyOverride,
+      singleTargetToggleDistanceMeters: scene.singleTargetToggleDistanceMeters,
+      multiNodeMinToggleDistanceMeters: scene.multiNodeMinToggleDistanceMeters,
+    );
+    final effectivePrimaryOnly = focusState.effectivePrimaryOnly;
+
+    final markers = <MapFramingMarker>[
+      ...scene.primaryMarkers,
+      if (!effectivePrimaryOnly && scene.approachMarker != null)
+        scene.approachMarker!,
+    ];
+    final polylines = <MapFramingPolyline>[
+      ...scene.primaryPolylines,
+      if (!effectivePrimaryOnly) ...scene.approachPolylines,
+    ];
+
+    final obstacles = <Rect>[...extraObstacles];
+    if (rightToolbarButtonCount > 0 &&
+        viewportSize.width > 80.0 &&
+        viewportSize.height > 80.0) {
+      final toolbarHeight = rightToolbarButtonCount * 44.0 +
+          (rightToolbarButtonCount - 1) * 10.0;
+      final fabTop =
+          viewportSize.height - rightToolbarBottomOffset - toolbarHeight;
+      final fabLeft = viewportSize.width - 14.0 - 44.0;
+      obstacles.add(Rect.fromLTWH(fabLeft, fabTop, 44.0, toolbarHeight));
+    }
+
+    if (focusState.showFocusToggle &&
+        focusToggleWidth > 0.0 &&
+        focusToggleHeight > 0.0 &&
+        viewportSize.width > (focusToggleWidth + 28.0) &&
+        viewportSize.height > 80.0) {
+      final pillBottom = focusToggleBottomOffset ?? rightToolbarBottomOffset;
+      final pillTop = viewportSize.height - pillBottom - focusToggleHeight;
+      obstacles.add(
+        Rect.fromLTWH(14.0, pillTop, focusToggleWidth, focusToggleHeight),
+      );
+    }
+
+    final solution = solve(
+      viewportSize: viewportSize,
+      topObstruction: topObstruction,
+      bottomObstruction: bottomObstruction,
+      polylines: polylines,
+      markers: markers,
+      obstacles: obstacles,
+      minStageHeight: minStageHeight,
+      minContextSpanMeters: minContextSpanMeters,
+    );
+
+    return MapDualLayerFramingResult(
+      solution: solution,
+      evaluation: focusState.evaluation,
+      showFocusToggle: focusState.showFocusToggle,
+      effectivePrimaryOnly: effectivePrimaryOnly,
     );
   }
 

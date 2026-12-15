@@ -1187,6 +1187,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
         guard !isDisposed, let ctx = mountedContext else { return }
         ctx.navigationController.refreshPuckScreenRotation()
+        ctx.overlayManager.syncCamera3DZoomScale(for: mapView)
         if hasActiveUserMapGesture() {
             releaseNavigationFollowOnUserGesture()
             apiTransitionDepth = 0

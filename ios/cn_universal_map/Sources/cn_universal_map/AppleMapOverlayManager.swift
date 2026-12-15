@@ -92,16 +92,41 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
 
     private let progressLock = UnfairLock()
     private var progressSnapshot: PolylineProgressSnapshot?
+    /// 3D 倾斜导航下全屏统一采用的相机参考缩放比，消除近/远瓦片 LOD 交界处线宽与箭头突变
+    private var fixed3DZoomScale: MKZoomScale?
 
     convenience init(
         polylineOverlay: CnMapPolylineOverlay,
-        initialProgress: PolylineProgressSnapshot? = nil
+        initialProgress: PolylineProgressSnapshot? = nil,
+        initialFixed3DZoomScale: MKZoomScale? = nil
     ) {
         self.init(overlay: polylineOverlay)
-        if let initialProgress = initialProgress {
+        if initialProgress != nil || initialFixed3DZoomScale != nil {
             progressLock.withLock {
                 self.progressSnapshot = initialProgress
+                self.fixed3DZoomScale = initialFixed3DZoomScale
             }
+        }
+    }
+
+    func updateFixed3DZoomScale(_ next: MKZoomScale?) {
+        let shouldRedraw: Bool = progressLock.withLock {
+            let prev = self.fixed3DZoomScale
+            switch (prev, next) {
+            case (nil, nil):
+                return false
+            case (let p?, let n?):
+                let ratio = abs(n - p) / max(p, 1e-6)
+                if ratio < 0.08 { return false }
+                self.fixed3DZoomScale = n
+                return true
+            default:
+                self.fixed3DZoomScale = next
+                return true
+            }
+        }
+        if shouldRedraw {
+            setNeedsDisplay()
         }
     }
 
@@ -199,30 +224,36 @@ final class DirectionArrowPolylineRenderer: MKPolylineRenderer {
     ) {
         guard !segments.isEmpty, zoomScale > 0 else { return }
 
-        let progress = progressLock.withLock { self.progressSnapshot }
-        let invScale = 1.0 / Double(zoomScale)
+        let (progress, locked3DScale) = progressLock.withLock {
+            (self.progressSnapshot, self.fixed3DZoomScale)
+        }
+        let effectiveZoomScale: MKZoomScale = (locked3DScale != nil && locked3DScale! > 0)
+            ? locked3DScale!
+            : zoomScale
+        let invScale = 1.0 / Double(effectiveZoomScale)
         let padScreenPt = max(Self.tilePaddingScreenPt, Double(lineWidthScreenPt) * 2.0)
         let padMapPoints = padScreenPt * invScale
         let expandedRect = mapRect.insetBy(dx: -padMapPoints, dy: -padMapPoints)
 
-        let roadWidth = MKRoadWidthAtZoomScale(zoomScale)
-        let rawLineWidth = lineWidthScreenPt / zoomScale
-        // 中高缩放层级（导航/街道级）在 [0.03125, 0.0625] 区间平滑过渡至系统路宽钳制，消除跨级跳变
+        let roadWidth = MKRoadWidthAtZoomScale(effectiveZoomScale)
+        let rawLineWidth = lineWidthScreenPt / effectiveZoomScale
+        // 中高缩放层级（导航/街道级）在 [0.03125, 0.0625] 区间平滑过渡至系统路宽钳制；
+        // 3D 倾斜导航时所有瓦片共享同一 effectiveZoomScale，彻底消除瓦片 LOD 交界处线宽跳变
         let scaledLineWidth: CGFloat
-        if zoomScale > 0.03125 && roadWidth > 0.1 {
+        if effectiveZoomScale > 0.03125 && roadWidth > 0.1 {
             let minW = roadWidth * 0.65
             let maxW = roadWidth * 1.15
             let clampedW = min(max(rawLineWidth, minW), maxW)
-            let tRaw = min(max((zoomScale - 0.03125) / 0.03125, 0.0), 1.0)
+            let tRaw = min(max((effectiveZoomScale - 0.03125) / 0.03125, 0.0), 1.0)
             let blend = tRaw * tRaw * (3.0 - 2.0 * tRaw)
             scaledLineWidth = rawLineWidth + (clampedW - rawLineWidth) * blend
         } else {
             scaledLineWidth = rawLineWidth
         }
         let widthRatio = rawLineWidth > 1e-6 ? (scaledLineWidth / rawLineWidth) : 1.0
-        let effectiveLineWidthScreenPt = scaledLineWidth * zoomScale
-        let scaledBorderWidth = scaledLineWidth + (borderWidthScreenPt * 2.0 / zoomScale) * widthRatio
-        let scaledDash = dashLengthsScreenPt?.map { max(1.0, $0) / zoomScale }
+        let effectiveLineWidthScreenPt = scaledLineWidth * effectiveZoomScale
+        let scaledBorderWidth = scaledLineWidth + (borderWidthScreenPt * 2.0 / effectiveZoomScale) * widthRatio
+        let scaledDash = dashLengthsScreenPt?.map { max(1.0, $0) / effectiveZoomScale }
 
         guard let prog = progress else {
             let fullPath = CGMutablePath()
@@ -613,11 +644,32 @@ final class AppleMapOverlayManager {
         }
     }
 
+    private var currentFixed3DZoomScale: MKZoomScale?
+
+    func syncCamera3DZoomScale(for mapView: MKMapView) {
+        let nextScale: MKZoomScale?
+        if mapView.camera.pitch > 5.0,
+           mapView.bounds.width > 1.0,
+           mapView.visibleMapRect.size.width > 1.0 {
+            nextScale = MKZoomScale(mapView.bounds.width / CGFloat(mapView.visibleMapRect.size.width))
+        } else {
+            nextScale = nil
+        }
+        currentFixed3DZoomScale = nextScale
+        guard !polylinesById.isEmpty else { return }
+        for overlay in polylinesById.values {
+            if let renderer = mapView.renderer(for: overlay) as? DirectionArrowPolylineRenderer {
+                renderer.updateFixed3DZoomScale(nextScale)
+            }
+        }
+    }
+
     func renderer(for overlay: MKOverlay) -> MKOverlayRenderer {
         if let polyline = overlay as? CnMapPolylineOverlay {
             return DirectionArrowPolylineRenderer(
                 polylineOverlay: polyline,
-                initialProgress: polylineProgressById[polyline.overlayId]
+                initialProgress: polylineProgressById[polyline.overlayId],
+                initialFixed3DZoomScale: currentFixed3DZoomScale
             )
         }
         if let circle = overlay as? CnMapCircleOverlay {

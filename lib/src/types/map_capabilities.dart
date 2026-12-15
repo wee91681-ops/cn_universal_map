@@ -45,6 +45,31 @@ class MapBottomSafeMetrics {
       );
 }
 
+/// 悬浮控件相对底部面板与顶部安全区的避让定位及渐隐结果（UI 与相机构图共享单一真相源）。
+@immutable
+class MapFloatingControlLayout {
+  final double bottomOffset;
+  final double opacity;
+
+  const MapFloatingControlLayout({
+    required this.bottomOffset,
+    required this.opacity,
+  });
+
+  bool get isVisible => opacity >= 0.05;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is MapFloatingControlLayout &&
+        other.bottomOffset == bottomOffset &&
+        other.opacity == opacity;
+  }
+
+  @override
+  int get hashCode => Object.hash(bottomOffset, opacity);
+}
+
 /// 当前活跃地图引擎的能力探测快照（只读）。
 ///
 /// 业务 UI 可据此按需显隐高阶交互控件（如实时路况、卫星图层切换等），
@@ -133,6 +158,63 @@ class MapCapabilities {
       attributionBottomInset: inset,
       floatingControlsBottom: controlsBottom,
       cameraBottomObstruction: cameraObstruction,
+    );
+  }
+
+  /// 计算标准竖排悬浮按钮列总高度（默认 44pt 按钮 + 10pt 间距）。
+  static double rightToolbarHeightForCount(
+    int buttonCount, {
+    double buttonSize = 44.0,
+    double gap = 10.0,
+  }) {
+    if (buttonCount <= 0) return 0.0;
+    return buttonCount * buttonSize + (buttonCount - 1) * gap;
+  }
+
+  /// 计算悬浮控件在底部面板抬高逼近 [topSafeClearance] 时的安全底边距与渐隐透明度。
+  ///
+  /// 当底部面板顶边逼近顶部安全区时，悬浮控件停靠在 `stageHeight - topSafeClearance - controlHeight`，
+  /// 并在 [fadeRangePx] 区间内平滑渐隐，避免冲撞状态栏或返回按钮。
+  MapFloatingControlLayout computeFloatingControlLayout({
+    required double bottomPanelHeight,
+    double? stageHeight,
+    double topSafeClearance = 96.0,
+    double attributionGap = 4.0,
+    double controlsGap = 10.0,
+    required double controlHeight,
+    double fadeRangePx = 36.0,
+  }) {
+    final metrics = computeBottomSafeMetrics(
+      bottomPanelHeight: bottomPanelHeight,
+      stageHeight: stageHeight,
+      topSafeClearance: topSafeClearance,
+      attributionGap: attributionGap,
+      controlsGap: controlsGap,
+    );
+    if (stageHeight == null || stageHeight <= 0.0) {
+      return MapFloatingControlLayout(
+        bottomOffset: metrics.floatingControlsBottom,
+        opacity: 1.0,
+      );
+    }
+    final maxBottom = math.max(
+      0.0,
+      stageHeight - topSafeClearance - math.max(0.0, controlHeight),
+    );
+    final rawBottom = metrics.floatingControlsBottom;
+    final clampedBottom = rawBottom.clamp(0.0, maxBottom).toDouble();
+    final overlap = rawBottom - maxBottom;
+    final double opacity;
+    if (overlap <= 0.0) {
+      opacity = 1.0;
+    } else if (fadeRangePx <= 0.0) {
+      opacity = 0.0;
+    } else {
+      opacity = (1.0 - (overlap / fadeRangePx)).clamp(0.0, 1.0).toDouble();
+    }
+    return MapFloatingControlLayout(
+      bottomOffset: clampedBottom,
+      opacity: opacity,
     );
   }
 

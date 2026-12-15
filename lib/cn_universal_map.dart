@@ -30,7 +30,7 @@ export 'src/navigation/external_map_launcher.dart'
 export 'src/navigation/nav_tts_service.dart'
     show NavTtsService, NavTtsSpeakResult;
 export 'src/types/map_capabilities.dart'
-    show MapBottomSafeMetrics, MapCapabilities;
+    show MapBottomSafeMetrics, MapCapabilities, MapFloatingControlLayout;
 export 'src/types/navigation_render_types.dart'
     show
         NavMapRenderer,
@@ -55,11 +55,15 @@ export 'src/types/map_types.dart'
 export 'src/utils/map_camera_framing_solver.dart'
     show
         MapCameraFramingSolver,
+        MapDualLayerFocusState,
+        MapDualLayerFramingResult,
+        MapDualLayerScene,
         MapFramingMarker,
         MapFramingPolyline,
         MapFramingSolution,
         MapRouteFocusEvaluation;
 export 'src/utils/map_viewport_bounds.dart' show MapViewportBounds;
+export 'src/utils/map_viewport_culler.dart' show MapViewportCuller;
 export 'src/utils/marker_icon_generator.dart'
     show MarkerBubbleStyle, MarkerIconGenerator;
 export 'src/widgets/universal_map_view.dart' show UniversalMapView;
