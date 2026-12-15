@@ -89,6 +89,9 @@ class TileSourceConfig {
   /// 当相机缩放超过此级别（如导航跟车 `18.0~18.5`）时，引擎自动拉伸该级瓦片渲染，杜绝 404 灰块破图。
   final int maxNativeZoom;
 
+  /// 瓦片源是否采用 TMS 反向 Y 轴编码（如腾讯栅格瓦片 `2^z - 1 - y`）。
+  final bool isTms;
+
   const TileSourceConfig({
     required this.baseUrlTemplate,
     this.annotationUrlTemplate,
@@ -100,9 +103,10 @@ class TileSourceConfig {
     this.cacheManager,
     this.tileProviderOverride,
     this.maxNativeZoom = 18,
+    this.isTms = false,
   });
 
-  /// 默认高德标准栅格瓦片配置（GCJ-02）。
+  /// 默认高德标准栅格瓦片配置（GCJ-02，四子节点并发 + 高清 2x）。
   factory TileSourceConfig.amapDefault({
     String userAgentPackageName = 'cn.universal.map',
     Map<String, String> headers = const {},
@@ -112,7 +116,8 @@ class TileSourceConfig {
   }) {
     return TileSourceConfig(
       baseUrlTemplate:
-          'https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=7&x={x}&y={y}&z={z}',
+          'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=7&x={x}&y={y}&z={z}',
+      subdomains: const ['1', '2', '3', '4'],
       coordSystem: TileCoordSystem.gcj02,
       userAgentPackageName: userAgentPackageName,
       headers: headers,
@@ -138,7 +143,8 @@ class TileSourceConfig {
         mapEquals(other.headers, headers) &&
         identical(other.cacheManager, cacheManager) &&
         identical(other.tileProviderOverride, tileProviderOverride) &&
-        other.maxNativeZoom == maxNativeZoom;
+        other.maxNativeZoom == maxNativeZoom &&
+        other.isTms == isTms;
   }
 
   @override
@@ -153,6 +159,7 @@ class TileSourceConfig {
         identityHashCode(cacheManager),
         identityHashCode(tileProviderOverride),
         maxNativeZoom,
+        isTms,
       );
 }
 

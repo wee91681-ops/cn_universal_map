@@ -783,9 +783,12 @@ class _TileMapWidgetState extends State<_TileMapWidget>
         useSatellite ? config.satelliteUrlTemplate! : config.baseUrlTemplate;
 
     Widget baseTileLayer = fmap.TileLayer(
-      key: ValueKey<String>('base_${activeBaseUrl}_${config.coordSystem.name}'),
+      key: ValueKey<String>(
+        'base_${activeBaseUrl}_${config.coordSystem.name}_${config.isTms}',
+      ),
       urlTemplate: activeBaseUrl,
       subdomains: config.subdomains,
+      tms: config.isTms,
       userAgentPackageName: config.userAgentPackageName,
       maxNativeZoom: config.maxNativeZoom,
       tileProvider: _baseLayerTileProvider,
@@ -813,9 +816,10 @@ class _TileMapWidgetState extends State<_TileMapWidget>
           _createIndependentTileProvider(config);
       _annotationLayerTileProvider = annoProvider;
       annotationTileLayer = fmap.TileLayer(
-        key: ValueKey<String>('anno_$annotationUrl'),
+        key: ValueKey<String>('anno_${annotationUrl}_${config.isTms}'),
         urlTemplate: annotationUrl,
         subdomains: config.subdomains,
+        tms: config.isTms,
         userAgentPackageName: config.userAgentPackageName,
         maxNativeZoom: config.maxNativeZoom,
         tileProvider: annoProvider,
@@ -842,8 +846,6 @@ class _TileMapWidgetState extends State<_TileMapWidget>
 
     final fmapMarkers = <fmap.Marker>[
       for (final m in sortedMarkers) _buildFlutterMapMarker(m),
-      if (widget.myLocationEnabled && widget.myLocationOverride != null)
-        _buildBuiltinUserLocationMarker(widget.myLocationOverride!),
     ];
 
     return fmap.FlutterMap(
@@ -967,6 +969,19 @@ class _TileMapWidgetState extends State<_TileMapWidget>
             },
           ),
         if (fmapMarkers.isNotEmpty) fmap.MarkerLayer(markers: fmapMarkers),
+        if (widget.myLocationEnabled && widget.myLocationOverride != null)
+          ValueListenableBuilder<_RenderedNavPuck?>(
+            valueListenable: _navPuckNotifier,
+            builder: (context, navPuck, _) {
+              // 导航态车标激活时自动抑制常规脉冲蓝点，杜绝双层重影
+              if (navPuck != null) return const SizedBox.shrink();
+              return fmap.MarkerLayer(
+                markers: <fmap.Marker>[
+                  _buildBuiltinUserLocationMarker(widget.myLocationOverride!),
+                ],
+              );
+            },
+          ),
         _NavigationPuckLayer(puckListenable: _navPuckNotifier),
       ],
     );

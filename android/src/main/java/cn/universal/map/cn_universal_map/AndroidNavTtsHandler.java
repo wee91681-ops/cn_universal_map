@@ -171,7 +171,9 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
         }
 
         if (initState == InitState.UNINITIALIZED || initState == InitState.INITIALIZING) {
-            pendingUtterance = new PendingUtterance(text, interrupt, rate, volume, speakDuringCall);
+            if (pendingUtterance == null || !pendingUtterance.interrupt || interrupt) {
+                pendingUtterance = new PendingUtterance(text, interrupt, rate, volume, speakDuringCall);
+            }
             ensureTtsInitializing(null);
             return "queued";
         }
