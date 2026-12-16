@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import '../types/map_types.dart';
 import 'nav_deviation_detector.dart';
 import 'nav_geometry.dart';
 import 'nav_models.dart';
@@ -19,13 +20,14 @@ class NavEngine {
     if (identical(route, _cachedRouteRef) && _cachedGeometry != null) {
       return _cachedGeometry!;
     }
+    final cachedRoute = _cachedRouteRef;
     if (_cachedGeometry != null &&
+        cachedRoute != null &&
         _cachedRouteId == route.id &&
         _cachedRoutePointCount == route.points.length &&
-        route.points.isNotEmpty &&
-        _cachedRouteRef != null &&
-        _cachedRouteRef!.points.first == route.points.first &&
-        _cachedRouteRef!.points.last == route.points.last) {
+        (identical(cachedRoute.points, route.points) ||
+            (cachedRoute.totalDistanceMeters == route.totalDistanceMeters &&
+                _samePoints(cachedRoute.points, route.points)))) {
       _cachedRouteRef = route;
       return _cachedGeometry!;
     }
@@ -35,6 +37,14 @@ class NavEngine {
     _cachedRoutePointCount = route.points.length;
     _cachedGeometry = built;
     return built;
+  }
+
+  static bool _samePoints(List<LatLng> a, List<LatLng> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   /// 纯函数单步演化：根据上一帧 [previous] 与最新定位 [location] 计算下一帧状态与语音事件。

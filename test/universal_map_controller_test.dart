@@ -51,9 +51,16 @@ class _FakeBackend implements MapControllerBackend {
     calls.add('resetNorth');
   }
 
+  final List<Offset> projectedOffsets = <Offset>[];
+  LatLng? Function(Offset localPoint)? customProjector;
+
   @override
   Future<LatLng?> pointToLatLng(Offset localPoint) async {
     calls.add('pointToLatLng');
+    projectedOffsets.add(localPoint);
+    if (customProjector != null) {
+      return customProjector!(localPoint);
+    }
     return LatLng(30.0 + localPoint.dy * 0.001, 104.0 + localPoint.dx * 0.001);
   }
 
@@ -199,6 +206,50 @@ void main() {
       expect(controller.capabilitiesListenable.value, controller.capabilities);
       expect(history.length, 2);
 
+      controller.dispose();
+    });
+
+    test('resolveViewportBounds 并行反投 4 个角点，地图旋转 45° 时不坍缩边界', () async {
+      final controller = UniversalMapController();
+      final backend = _FakeBackend()
+        ..customProjector = (Offset pt) {
+          // 模拟 45° 旋转：对角线 (0,0)-(100,100) 共经度 104.0，极值落在 (100,0) 与 (0,100)
+          if (pt == Offset.zero) return const LatLng(30.10, 104.00);
+          if (pt == const Offset(100, 100)) return const LatLng(30.00, 104.00);
+          if (pt == const Offset(100, 0)) return const LatLng(30.05, 104.10);
+          if (pt == const Offset(0, 100)) return const LatLng(30.05, 103.90);
+          return null;
+        };
+      controller.attachBackend(backend);
+
+      final bounds = await controller.resolveViewportBounds(
+        viewportSize: const Size(100, 100),
+        fallbackCenter: const LatLng(30.05, 104.00),
+        fallbackZoom: 14.0,
+        bufferRatio: 0.0,
+      );
+
+      expect(backend.projectedOffsets.length, 4);
+      expect(bounds.minLat, lessThanOrEqualTo(30.00));
+      expect(bounds.maxLat, greaterThanOrEqualTo(30.10));
+      expect(bounds.minLng, lessThanOrEqualTo(103.90));
+      expect(bounds.maxLng, greaterThanOrEqualTo(104.10));
+      expect(bounds.contains(30.05, 103.91), isTrue);
+      expect(bounds.contains(30.05, 104.09), isTrue);
+      controller.dispose();
+    });
+
+    test('resetNorth 标记编程移动，不触发用户拖拽锁定', () async {
+      final controller = UniversalMapController();
+      final backend = _FakeBackend();
+      controller.attachBackend(backend);
+
+      await controller.resetNorth(animated: false);
+      controller.handleCameraMove(
+        const CameraPosition(target: LatLng(30.65, 104.06), zoom: 15.0),
+        programmaticGuard: const Duration(milliseconds: 800),
+      );
+      expect(controller.hasUserMovedCamera, isFalse);
       controller.dispose();
     });
   });

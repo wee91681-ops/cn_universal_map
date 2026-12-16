@@ -438,5 +438,74 @@ void main() {
       session.dispose();
       await renderer.takeoverController.close();
     });
+
+    test('NavEngine.geometryFor 同 ID 同点数但中间路径不同的重算不误命中旧缓存', () {
+      final engine = NavEngine();
+      final route1 = NavRoute(
+        id: 'shared_id',
+        points: const <LatLng>[
+          LatLng(30.6500, 104.0600),
+          LatLng(30.6520, 104.0600),
+          LatLng(30.6540, 104.0600),
+        ],
+        totalDistanceMeters: 444.0,
+        totalDurationSeconds: 40.0,
+        steps: const <NavStep>[],
+        legs: const <NavLeg>[
+          NavLeg(
+            index: 0,
+            startPointIndex: 0,
+            endPointIndex: 2,
+            startStepIndex: 0,
+            endStepIndex: 0,
+            targetWaypoint: LatLng(30.6540, 104.0600),
+            distanceMeters: 444.0,
+            durationSeconds: 40.0,
+          ),
+        ],
+      );
+      final route2 = NavRoute(
+        id: 'shared_id',
+        points: const <LatLng>[
+          LatLng(30.6500, 104.0600),
+          LatLng(30.6520, 104.0680), // 中间绕行点明显不同
+          LatLng(30.6540, 104.0600),
+        ],
+        totalDistanceMeters: 1600.0,
+        totalDurationSeconds: 120.0,
+        steps: const <NavStep>[],
+        legs: const <NavLeg>[
+          NavLeg(
+            index: 0,
+            startPointIndex: 0,
+            endPointIndex: 2,
+            startStepIndex: 0,
+            endStepIndex: 0,
+            targetWaypoint: LatLng(30.6540, 104.0600),
+            distanceMeters: 1600.0,
+            durationSeconds: 120.0,
+          ),
+        ],
+      );
+
+      final geom1 = engine.geometryFor(route1);
+      final geom2 = engine.geometryFor(route2);
+      expect(identical(geom1, geom2), isFalse);
+      expect(geom2.totalArcLengthMeters, greaterThan(geom1.totalArcLengthMeters + 500));
+    });
+
+    test('ValhallaRouteParser 遇到无有效分段时抛出 FormatException', () {
+      const parser = ValhallaRouteParser(routeId: 'bad_route');
+      expect(
+        () => parser.parse(
+          <String, dynamic>{
+            'trip': <String, dynamic>{
+              'legs': <dynamic>['invalid_leg_entry'],
+            },
+          },
+        ),
+        throwsA(isA<FormatException>()),
+      );
+    });
   });
 }

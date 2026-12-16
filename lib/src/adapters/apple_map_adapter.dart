@@ -796,6 +796,21 @@ class _AppleMapControllerBackend implements NavigationControllerBackend {
     _takeoverCallback = callback;
   }
 
+  Future<T?> _safeInvoke<T>(String method, [Object? args]) async {
+    if (_disposed) return null;
+    try {
+      return await channel.invokeMethod<T>(method, args);
+    } catch (error, stackTrace) {
+      CnUniversalMap.log(
+        MapLogLevel.warning,
+        '[AppleMapControllerBackend] MethodChannel 调用失败: $method',
+        error,
+        stackTrace,
+      );
+      return null;
+    }
+  }
+
   @override
   Future<void> syncNavigationFrame(NavigationFrameUpdate frame) async {
     if (_disposed) return;
@@ -844,7 +859,7 @@ class _AppleMapControllerBackend implements NavigationControllerBackend {
       };
     }
 
-    await channel.invokeMethod<void>('navigation#syncFrame', <String, dynamic>{
+    await _safeInvoke<void>('navigation#syncFrame', <String, dynamic>{
       'frameSeq': frame.frameSeq,
       'followToken': frame.followToken,
       'camera': ?cameraMap,
@@ -860,7 +875,7 @@ class _AppleMapControllerBackend implements NavigationControllerBackend {
     bool resetPitchToZero = true,
   }) async {
     if (_disposed) return;
-    await channel.invokeMethod<void>('navigation#clear', <String, dynamic>{
+    await _safeInvoke<void>('navigation#clear', <String, dynamic>{
       'clearSeq': clearSeq,
       'polylineId': ?polylineId,
       'resetPitchToZero': resetPitchToZero,
@@ -878,7 +893,7 @@ class _AppleMapControllerBackend implements NavigationControllerBackend {
   }) async {
     if (_disposed) return;
     final gcj = CoordTransform.wgs84ToGcj02(target);
-    await channel.invokeMethod<void>('camera#move', <String, dynamic>{
+    await _safeInvoke<void>('camera#move', <String, dynamic>{
       'lat': gcj.latitude,
       'lng': gcj.longitude,
       'zoom': ?zoom,
@@ -903,7 +918,7 @@ class _AppleMapControllerBackend implements NavigationControllerBackend {
       return <String, double>{'lat': gcj.latitude, 'lng': gcj.longitude};
     }).toList(growable: false);
 
-    await channel.invokeMethod<void>('camera#fitBounds', <String, dynamic>{
+    await _safeInvoke<void>('camera#fitBounds', <String, dynamic>{
       'points': gcjPoints,
       'padding': <String, double>{
         'top': padding.top,
@@ -920,7 +935,7 @@ class _AppleMapControllerBackend implements NavigationControllerBackend {
   @override
   Future<void> resetNorth({bool animated = true}) async {
     if (_disposed) return;
-    await channel.invokeMethod<void>('camera#resetNorth', <String, dynamic>{
+    await _safeInvoke<void>('camera#resetNorth', <String, dynamic>{
       'animated': animated,
     });
   }
@@ -928,7 +943,7 @@ class _AppleMapControllerBackend implements NavigationControllerBackend {
   @override
   Future<LatLng?> pointToLatLng(Offset localPoint) async {
     if (_disposed) return null;
-    final result = await channel.invokeMethod<dynamic>(
+    final result = await _safeInvoke<dynamic>(
       'camera#pointToLatLng',
       <String, double>{'x': localPoint.dx, 'y': localPoint.dy},
     );

@@ -262,6 +262,12 @@ class ValhallaRouteParser implements NavRouteParser<Map<String, dynamic>> {
       }
     }
 
+    if (allPoints.length < 2 || builtLegs.isEmpty) {
+      throw const FormatException(
+        'Valhalla trip contains no valid legs or fewer than 2 route points',
+      );
+    }
+
     return NavRoute(
       id: routeId,
       points: allPoints,

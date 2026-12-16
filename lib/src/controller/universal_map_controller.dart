@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -359,6 +358,7 @@ class UniversalMapController implements NavMapRenderer {
   /// 恢复地图上北下南（0°）正北朝向。
   Future<void> resetNorth({bool animated = true}) {
     if (_isDisposed) return Future<void>.value();
+    markProgrammaticCameraMove();
     final backend = _backend;
     if (backend != null) {
       return backend.resetNorth(animated: animated);
@@ -528,19 +528,31 @@ class UniversalMapController implements NavMapRenderer {
       try {
         final results = await Future.wait<LatLng?>([
           pointToLatLng(Offset.zero),
+          pointToLatLng(Offset(viewportSize.width, 0)),
+          pointToLatLng(Offset(0, viewportSize.height)),
           pointToLatLng(Offset(viewportSize.width, viewportSize.height)),
         ]);
-        final topLeft = results[0];
-        final bottomRight = results[1];
-        if (topLeft != null &&
-            bottomRight != null &&
-            topLeft.isValid &&
-            bottomRight.isValid) {
+        final validPoints = results
+            .whereType<LatLng>()
+            .where((pt) => pt.isValid)
+            .toList(growable: false);
+        if (validPoints.length >= 2) {
+          var minLat = validPoints.first.latitude;
+          var maxLat = validPoints.first.latitude;
+          var minLng = validPoints.first.longitude;
+          var maxLng = validPoints.first.longitude;
+          for (var i = 1; i < validPoints.length; i++) {
+            final pt = validPoints[i];
+            if (pt.latitude < minLat) minLat = pt.latitude;
+            if (pt.latitude > maxLat) maxLat = pt.latitude;
+            if (pt.longitude < minLng) minLng = pt.longitude;
+            if (pt.longitude > maxLng) maxLng = pt.longitude;
+          }
           final raw = MapViewportBounds(
-            minLat: math.min(topLeft.latitude, bottomRight.latitude),
-            maxLat: math.max(topLeft.latitude, bottomRight.latitude),
-            minLng: math.min(topLeft.longitude, bottomRight.longitude),
-            maxLng: math.max(topLeft.longitude, bottomRight.longitude),
+            minLat: minLat,
+            maxLat: maxLat,
+            minLng: minLng,
+            maxLng: maxLng,
           );
           if ((raw.maxLat - raw.minLat) > 1e-5 &&
               (raw.maxLng - raw.minLng) > 1e-5) {

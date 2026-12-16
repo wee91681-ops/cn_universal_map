@@ -2,6 +2,14 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.14] - 2026-12-16
+
+### Fixed
+- **旋转视口四点反投边界修复**：`UniversalMapController.resolveViewportBounds` 从仅反投 2 个对角点升级为并行反投 4 个屏幕角点，消除地图旋转（非零 `bearing`）时可视包围盒坍缩导致的气泡误裁剪。
+- **iOS 控制器通道异常保护**：`AppleMapAdapter._AppleMapControllerBackend` 全部 6 个 `MethodChannel` 方法统一经由 `_safeInvoke` 捕获 `PlatformException` / `MissingPluginException`，避免 iOS 视图销毁或热重启窗口期 1Hz 导航帧逃逸为未捕获异步异常。
+- **导航几何缓存防碰撞**：`NavEngine.geometryFor` 替换仅比对首尾点与长度的启发式命中，改用点列引用或全量点列+总距校验，避免同 `routeId` 同点数重算误命中旧路线几何。
+- **Valhalla 解析空分段防护与正北复位编程标记**：`ValhallaRouteParser.parse` 补充有效分段与点数 `< 2` 的 `FormatException` 校验；`UniversalMapController.resetNorth` 补齐 `markProgrammaticCameraMove()` 标记。
+
 ## [0.6.13] - 2026-12-16
 
 ### Fixed

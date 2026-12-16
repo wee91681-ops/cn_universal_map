@@ -1,5 +1,5 @@
 group = 'cn.universal.map.cn_universal_map'
-version = '0.6.13'
+version = '0.6.14'
 
 buildscript {
     repositories {
