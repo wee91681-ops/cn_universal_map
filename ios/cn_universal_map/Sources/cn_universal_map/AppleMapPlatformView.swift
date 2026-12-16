@@ -921,6 +921,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             if allowFollow { cameraOwnership = .navigationFollowing(followToken: followToken) }
             if let ctx = mountedContext {
                 ctx.navigationController.syncFrame(args, allowCameraFollow: allowFollow, overlayManager: ctx.overlayManager)
+                syncEffectiveUserLocationVisibility(on: ctx.mapView)
             } else {
                 pendingSpec?.navFrame = (args: args, allowFollow: allowFollow)
             }
@@ -938,6 +939,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     resetPitchToZero: (args["resetPitchToZero"] as? Bool) ?? true,
                     polylineId: args["polylineId"] as? String, overlayManager: ctx.overlayManager
                 )
+                syncEffectiveUserLocationVisibility(on: ctx.mapView)
             }
             result(nil)
 
@@ -977,6 +979,15 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         return configChanged
     }
 
+    private func syncEffectiveUserLocationVisibility(on mapView: MKMapView) {
+        guard let myLocationEnabled = currentMyLocationEnabled else { return }
+        let isNavPuckVisible = mountedContext?.navigationController.isPuckVisible ?? false
+        let effectiveShowsUserLocation = myLocationEnabled && !isNavPuckVisible
+        if mapView.showsUserLocation != effectiveShowsUserLocation {
+            mapView.showsUserLocation = effectiveShowsUserLocation
+        }
+    }
+
     private func syncStoredOptions(
         to mapView: MKMapView,
         forceSyncConfiguration: Bool,
@@ -988,10 +999,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                 mapView.overrideUserInterfaceStyle = targetStyle
             }
         }
-        if let myLocationEnabled = currentMyLocationEnabled,
-           mapView.showsUserLocation != myLocationEnabled {
-            mapView.showsUserLocation = myLocationEnabled
-        }
+        syncEffectiveUserLocationVisibility(on: mapView)
         if forceSyncConfiguration {
             syncMapConfiguration(on: mapView)
         }

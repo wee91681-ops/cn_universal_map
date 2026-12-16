@@ -15,9 +15,11 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import io.flutter.plugin.common.BinaryMessenger;
@@ -39,6 +41,7 @@ import io.flutter.plugin.common.MethodChannel;
 final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     static final String CHANNEL_NAME = "cn_universal_map/tts";
     private static final long WATCHDOG_TIMEOUT_MS = 15_000L;
+    private static final long INIT_TIMEOUT_MS = 10_000L;
 
     private enum InitState {
         UNINITIALIZED,
@@ -81,8 +84,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     @Nullable
     private PendingUtterance pendingUtterance;
     private final List<Runnable> pendingInitCallbacks = new ArrayList<>();
-    @Nullable
-    private String activeUtteranceId;
+    private final Set<String> pendingUtteranceIds = new HashSet<>();
     private boolean holdsAudioFocus = false;
     @Nullable
     private AudioFocusRequest audioFocusRequestOreo;
@@ -96,6 +98,12 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     };
 
     private final Runnable focusWatchdogRunnable = this::stopSpeakingAndReleaseFocus;
+    private final Runnable initTimeoutRunnable = () -> {
+        if (isDisposed || initState != InitState.INITIALIZING) return;
+        initState = InitState.FAILED;
+        pendingUtterance = null;
+        flushInitCallbacks();
+    };
 
     AndroidNavTtsHandler(@NonNull Context context, @NonNull BinaryMessenger messenger) {
         this.appContext = context.getApplicationContext();
@@ -195,10 +203,15 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
             return;
         }
         initState = InitState.INITIALIZING;
+        mainHandler.removeCallbacks(initTimeoutRunnable);
+        mainHandler.postDelayed(initTimeoutRunnable, INIT_TIMEOUT_MS);
         try {
             tts = new TextToSpeech(appContext, status -> mainHandler.post(() -> {
-                if (isDisposed || tts == null) {
-                    initState = InitState.FAILED;
+                mainHandler.removeCallbacks(initTimeoutRunnable);
+                if (isDisposed || tts == null || initState != InitState.INITIALIZING) {
+                    if (initState == InitState.INITIALIZING) {
+                        initState = InitState.FAILED;
+                    }
                     flushInitCallbacks();
                     return;
                 }
@@ -237,6 +250,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
                 flushInitCallbacks();
             }));
         } catch (Throwable t) {
+            mainHandler.removeCallbacks(initTimeoutRunnable);
             initState = InitState.FAILED;
             pendingUtterance = null;
             flushInitCallbacks();
@@ -296,12 +310,10 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     private void onUtteranceTerminated(@Nullable String utteranceId) {
         mainHandler.post(() -> {
             if (isDisposed) return;
-            if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
-                activeUtteranceId = null;
-                mainHandler.removeCallbacks(focusWatchdogRunnable);
-                abandonAudioFocusIfHeld();
-            } else if (tts != null && !tts.isSpeaking()) {
-                activeUtteranceId = null;
+            if (utteranceId != null) {
+                pendingUtteranceIds.remove(utteranceId);
+            }
+            if (pendingUtteranceIds.isEmpty()) {
                 mainHandler.removeCallbacks(focusWatchdogRunnable);
                 abandonAudioFocusIfHeld();
             }
@@ -332,7 +344,10 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
         float androidRate = Math.max(0.5f, Math.min(2.0f, (float) (normalizedRate * 2.0)));
         float clampedVol = Math.max(0.0f, Math.min(1.0f, (float) volume));
         String utteranceId = "cn_nav_utt_" + utteranceCounter.incrementAndGet();
-        activeUtteranceId = utteranceId;
+        if (interrupt) {
+            pendingUtteranceIds.clear();
+        }
+        pendingUtteranceIds.add(utteranceId);
 
         Bundle params = new Bundle();
         params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, clampedVol);
@@ -346,11 +361,13 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
             speakResult = TextToSpeech.ERROR;
         }
 
-        // 红线防死锁：一旦 speak() 返回非 SUCCESS，同步立即释放音频焦点
+        // 红线防死锁：一旦 speak() 返回非 SUCCESS，同步移除该句并在无待播句时立即释放音频焦点
         if (speakResult != TextToSpeech.SUCCESS) {
-            activeUtteranceId = null;
-            mainHandler.removeCallbacks(focusWatchdogRunnable);
-            abandonAudioFocusIfHeld();
+            pendingUtteranceIds.remove(utteranceId);
+            if (pendingUtteranceIds.isEmpty()) {
+                mainHandler.removeCallbacks(focusWatchdogRunnable);
+                abandonAudioFocusIfHeld();
+            }
             return "failed";
         }
 
@@ -408,7 +425,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     }
 
     private void stopSpeakingAndReleaseFocus() {
-        activeUtteranceId = null;
+        pendingUtteranceIds.clear();
         mainHandler.removeCallbacks(focusWatchdogRunnable);
         if (tts != null) {
             try {
@@ -425,7 +442,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
         channel.setMethodCallHandler(null);
         pendingUtterance = null;
         pendingInitCallbacks.clear();
-        activeUtteranceId = null;
+        pendingUtteranceIds.clear();
         mainHandler.removeCallbacksAndMessages(null);
         if (tts != null) {
             try {

@@ -128,20 +128,26 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
     // MARK: - AVSpeechSynthesizerDelegate（出口 1 & 2）
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        if utterance === activeUtterance {
-            activeUtterance = nil
-            deactivatePlaybackSessionIfOwned()
-        } else if activeUtterance == nil && !synthesizer.isSpeaking {
-            deactivatePlaybackSessionIfOwned()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if utterance === self.activeUtterance {
+                self.activeUtterance = nil
+                self.deactivatePlaybackSessionIfOwned()
+            } else if self.activeUtterance == nil && !self.synthesizer.isSpeaking {
+                self.deactivatePlaybackSessionIfOwned()
+            }
         }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        if utterance === activeUtterance {
-            activeUtterance = nil
-            deactivatePlaybackSessionIfOwned()
-        } else if activeUtterance == nil && !synthesizer.isSpeaking {
-            deactivatePlaybackSessionIfOwned()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if utterance === self.activeUtterance {
+                self.activeUtterance = nil
+                self.deactivatePlaybackSessionIfOwned()
+            } else if self.activeUtterance == nil && !self.synthesizer.isSpeaking {
+                self.deactivatePlaybackSessionIfOwned()
+            }
         }
     }
 

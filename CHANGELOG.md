@@ -2,6 +2,17 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.13] - 2026-12-16
+
+### Fixed
+- **iOS TTS 回调主线程收口**：`AppleNavTtsHandler` 的 `AVSpeechSynthesizerDelegate` 回调（`didFinish` / `didCancel`）统一派发至主线程，消除后台音频线程与主线程并发读写 `activeUtterance` 与 `didActivatePlaybackSession` 的数据竞争。
+- **Android TTS 队列焦点与初始化超时保护**：`AndroidNavTtsHandler` 将单槽 `activeUtteranceId` 升级为 `pendingUtteranceIds` 集合追踪，仅在所有待播句子终结时释放音频焦点，避免 `QUEUE_ADD` 排队播报过早释放焦点；同时新增 `10s` 初始化超时看门狗，防止异常 ROM 下 `tts#isAvailable` 永久挂起。
+- **导航定位流异常防崩溃**：`NavSessionController.start(locationStream: ...)` 显式注册 `onError` 监听与可选 `onLocationError` 回调，拦截上游定位流瞬时异常并维持导航会话存活。
+- **动态气泡图标生成器防碰撞与防并发重绘**：`MarkerBubbleStyle.styleSignature` 补齐 `padding` 四边维度；`MarkerIconGenerator.createTextBubble` 新增并发在途去重（`_inFlight`）、`try/finally` 资源释放保护与 `byteData` 偏移切片安全读取。
+- **iOS 导航态与原生蓝点自动互斥**：`AppleMapNavigationController` 暴露 `isPuckVisible`，`AppleMapPlatformView` 在导航车标挂载期间自动隐藏原生 `MKMapView.showsUserLocation`，退出导航后自动恢复。
+- **离线瓦片取消加载静默退出**：`CachedTileProvider` 在 `cancelLoading` 触发时改为返回 `TileProvider.transparentImage` 并立即从 `ImageCache` 驱逐该 key，避免快速拖放缩放时持续抛出 `StateError` 污染错误上报，并移除 `as dynamic` 动态调用。
+- **跨端版本元数据同步**：统一对齐 `pubspec.yaml`、`ios/cn_universal_map.podspec`、`android/build.gradle`、`README.md` 与 `CHANGELOG.md` 至 `0.6.13`。
+
 ## [0.6.6] - 2026-12-15
 
 ### Improved

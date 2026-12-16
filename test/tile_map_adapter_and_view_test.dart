@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:cn_universal_map/cn_universal_map.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_map/flutter_map.dart' as fmap;
 import 'package:flutter_test/flutter_test.dart';
 
@@ -31,6 +33,19 @@ class _MemoryTestTileProvider extends fmap.TileProvider {
     disposeCallCount++;
     super.dispose();
   }
+}
+
+class _HangingCacheManager implements BaseCacheManager {
+  @override
+  Future<Never> getSingleFile(
+    String url, {
+    String? key,
+    Map<String, String>? headers,
+  }) =>
+      Completer<Never>().future;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 void main() {
@@ -342,6 +357,84 @@ void main() {
         await generator.createTextBubble(text: '¥99');
         await generator.createTextBubble(text: '¥128');
         expect(generator.cacheLength, equals(2));
+      });
+    });
+
+    testWidgets('MarkerIconGenerator padding 维度签名独立且并发请求单飞去重',
+        (WidgetTester tester) async {
+      await tester.runAsync(() async {
+        final generator = MarkerIconGenerator(maxEntries: 8);
+        const compact = MarkerBubbleStyle(
+          padding: EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        );
+        const spacious = MarkerBubbleStyle(
+          padding: EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+        );
+
+        final a = await generator.createTextBubble(text: '¥66', style: compact);
+        final b =
+            await generator.createTextBubble(text: '¥66', style: spacious);
+        expect(a.icon.cacheKey, isNot(equals(b.icon.cacheKey)));
+        expect(b.logicalSize.width, greaterThan(a.logicalSize.width));
+        expect(b.logicalSize.height, greaterThan(a.logicalSize.height));
+
+        final concurrent = await Future.wait([
+          generator.createTextBubble(text: '并发', style: compact),
+          generator.createTextBubble(text: '并发', style: compact),
+          generator.createTextBubble(text: '并发', style: compact),
+        ]);
+        expect(
+          identical(concurrent[0].icon.bytes, concurrent[1].icon.bytes),
+          isTrue,
+        );
+        expect(
+          identical(concurrent[1].icon.bytes, concurrent[2].icon.bytes),
+          isTrue,
+        );
+      });
+    });
+
+    testWidgets('CachedTileProvider 取消加载时静默返回透明占位且驱逐 ImageCache',
+        (WidgetTester tester) async {
+      await tester.runAsync(() async {
+        final tileProvider = CachedTileProvider(
+          cacheManager: _HangingCacheManager(),
+        );
+        final cancelCompleter = Completer<void>();
+        final imageProvider = tileProvider.getImageWithCancelLoadingSupport(
+          const fmap.TileCoordinates(1, 2, 3),
+          fmap.TileLayer(
+            urlTemplate: 'https://tiles.example.com/{z}/{x}/{y}.png',
+          ),
+          cancelCompleter.future,
+        );
+
+        final resolved = Completer<ImageInfo>();
+        Object? caughtError;
+        final stream = imageProvider.resolve(ImageConfiguration.empty);
+        late final ImageStreamListener listener;
+        listener = ImageStreamListener(
+          (ImageInfo info, bool _) {
+            if (!resolved.isCompleted) resolved.complete(info);
+          },
+          onError: (Object error, StackTrace? _) {
+            caughtError = error;
+            if (!resolved.isCompleted) resolved.completeError(error);
+          },
+        );
+        stream.addListener(listener);
+
+        cancelCompleter.complete();
+        final info = await resolved.future.timeout(const Duration(seconds: 5));
+        stream.removeListener(listener);
+        info.dispose();
+
+        await Future<void>.delayed(Duration.zero);
+        expect(caughtError, isNull);
+        expect(
+          PaintingBinding.instance.imageCache.containsKey(imageProvider),
+          isFalse,
+        );
       });
     });
 

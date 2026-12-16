@@ -106,6 +106,7 @@ final class AppleMapNavigationController {
     private let puckAnnotation = CnNavPuckAnnotation(coordinate: CLLocationCoordinate2D(latitude: 0, longitude: 0))
     private weak var activePuckView: CnNavPuckAnnotationView?
     private var isPuckMounted = false
+    var isPuckVisible: Bool { isPuckMounted }
     private var currentPuckHeading: Double = 0.0
     private var cameraInterp: CameraInterpolation?
     private var puckInterp: PuckInterpolation?

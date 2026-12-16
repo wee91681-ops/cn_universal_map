@@ -135,5 +135,45 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(session.value.isFollowingCamera, isFalse);
     });
+
+    test('intercepts locationStream errors via onLocationError without crashing session',
+        () async {
+      final renderer = _FakeNavRenderer();
+      final locationController = StreamController<NavLocation>();
+      final errors = <Object>[];
+
+      final session = NavSessionController(
+        initialRoute: _sampleRoute(),
+        renderer: renderer,
+        autoResumeFollowDuration: null,
+        observeAppLifecycle: false,
+        onLocationError: (Object err, StackTrace _) => errors.add(err),
+      );
+      addTearDown(() async {
+        session.dispose();
+        renderer.dispose();
+        await locationController.close();
+      });
+
+      session.start(locationStream: locationController.stream);
+      final framesBefore = renderer.dispatchedFrames;
+
+      locationController.addError(StateError('transient gps error'));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(errors, hasLength(1));
+      expect(errors.first, isA<StateError>());
+
+      locationController.add(
+        NavLocation(
+          position: const LatLng(30.9710, 104.2800),
+          speedMps: 6.0,
+          heading: 0.0,
+          horizontalAccuracyM: 5.0,
+          timestamp: DateTime(2026, 12, 16, 12, 0, 0),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(renderer.dispatchedFrames, greaterThan(framesBefore));
+    });
   });
 }

@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
+import '../cn_universal_map_facade.dart';
+import '../config/map_plugin_config.dart';
 import '../types/map_types.dart';
 import '../types/navigation_render_types.dart';
 import 'nav_engine.dart';
@@ -79,6 +81,7 @@ class NavSessionController
   final NavRerouteProvider? rerouteProvider;
   final NavVoiceConsumer? onVoiceEvent;
   final ValueChanged<NavRoute>? onRouteChanged;
+  final void Function(Object error, StackTrace stackTrace)? onLocationError;
 
   /// 偏航重算冷却窗口（默认 `7s`，处于 `6~8s` 工业防雪崩区间）。
   final Duration rerouteCooldown;
@@ -117,6 +120,7 @@ class NavSessionController
     this.rerouteProvider,
     this.onVoiceEvent,
     this.onRouteChanged,
+    this.onLocationError,
     this.rerouteCooldown = const Duration(seconds: 7),
     this.autoResumeFollowDuration = const Duration(seconds: 7),
     String? routePolylineId,
@@ -164,9 +168,23 @@ class NavSessionController
     );
     if (locationStream != null) {
       _locationSub?.cancel();
-      _locationSub = locationStream.listen(ingestLocation);
+      _locationSub = locationStream.listen(
+        ingestLocation,
+        onError: _handleLocationError,
+      );
     }
     _dispatchRenderFrame(immediate: true);
+  }
+
+  void _handleLocationError(Object error, StackTrace stackTrace) {
+    if (_isDisposed) return;
+    CnUniversalMap.log(
+      MapLogLevel.warning,
+      '[NavSessionController] 定位流异常，已拦截以保持导航会话存活',
+      error,
+      stackTrace,
+    );
+    onLocationError?.call(error, stackTrace);
   }
 
   /// 动态更新顶底悬浮面板遮挡高度（无需重建 `UniversalMapView`）。

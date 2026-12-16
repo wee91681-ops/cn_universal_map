@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -136,34 +137,54 @@ class _CachedTileImageProvider
     );
   }
 
+  Future<ui.Codec> _decodeTransparentAndEvict(
+    _CachedTileImageProvider key,
+    ImageDecoderCallback decode,
+  ) async {
+    scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
+    final buffer = await ui.ImmutableBuffer.fromUint8List(
+      TileProvider.transparentImage,
+    );
+    return decode(buffer);
+  }
+
   Future<ui.Codec> _loadAsync(
     _CachedTileImageProvider key,
     ImageDecoderCallback decode,
   ) async {
     var cancelled = false;
-    key.cancelLoading?.then((_) => cancelled = true);
     var hasCachedFile = false;
     try {
-      if (cancelled) {
-        throw StateError('Tile loading cancelled before fetch: ${key.url}');
-      }
       final fileFuture = key.cacheManager.getSingleFile(
         key.url,
         headers: key.headers,
       );
-      final file = key.cancelLoading == null
-          ? await fileFuture
-          : await Future.any<dynamic>([
-              fileFuture,
-              key.cancelLoading!.then((_) => null),
-            ]);
+      final File? file;
+      if (key.cancelLoading == null) {
+        file = await fileFuture;
+      } else {
+        final completer = Completer<File?>();
+        fileFuture.then(
+          (f) {
+            if (!completer.isCompleted) completer.complete(f);
+          },
+          onError: (Object err, StackTrace st) {
+            if (!completer.isCompleted) completer.completeError(err, st);
+          },
+        );
+        key.cancelLoading!.then((_) {
+          cancelled = true;
+          if (!completer.isCompleted) completer.complete(null);
+        });
+        file = await completer.future;
+      }
       if (cancelled || file == null) {
-        throw StateError('Tile loading cancelled during fetch: ${key.url}');
+        return await _decodeTransparentAndEvict(key, decode);
       }
       hasCachedFile = true;
-      final bytes = await (file as dynamic).readAsBytes() as Uint8List;
+      final bytes = await file.readAsBytes();
       if (cancelled) {
-        throw StateError('Tile loading cancelled before decode: ${key.url}');
+        return await _decodeTransparentAndEvict(key, decode);
       }
       if (bytes.isEmpty) {
         throw StateError('Empty tile image bytes for ${key.url}');
@@ -171,20 +192,21 @@ class _CachedTileImageProvider
       final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       return await decode(buffer);
     } catch (error, stackTrace) {
-      if (hasCachedFile && !cancelled) {
+      if (cancelled) {
+        return _decodeTransparentAndEvict(key, decode);
+      }
+      if (hasCachedFile) {
         // 清理 0 字节或损坏的磁盘缓存文件，避免 30 天内持续解码失败
         unawaited(
           key.cacheManager.removeFile(key.url).catchError((Object _) {}),
         );
       }
-      if (!cancelled) {
-        CnUniversalMap.log(
-          MapLogLevel.debug,
-          '[CachedTileProvider] 瓦片加载失败: ${key.url}',
-          error,
-          stackTrace,
-        );
-      }
+      CnUniversalMap.log(
+        MapLogLevel.debug,
+        '[CachedTileProvider] 瓦片加载失败: ${key.url}',
+        error,
+        stackTrace,
+      );
       rethrow;
     }
   }
