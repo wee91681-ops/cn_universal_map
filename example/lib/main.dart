@@ -225,11 +225,11 @@ class _MapVerificationPageState extends State<MapVerificationPage> {
             ),
           ),
 
-          // 顶部开放式安全区状态胶囊（严避灵动岛/状态栏，单行防截断）
+          // 顶部开放式安全区状态胶囊（严避灵动岛/状态栏/横屏刘海，单行防截断）
           Positioned(
             top: padding.top + 10,
-            left: 16,
-            right: 72,
+            left: 16 + padding.left,
+            right: 72 + padding.right,
             child: Container(
               constraints: const BoxConstraints(minHeight: 44),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -268,10 +268,10 @@ class _MapVerificationPageState extends State<MapVerificationPage> {
             ),
           ),
 
-          // 右上侧原生地图图层悬浮控件组（全部触控热区 >= 44x44dp）
+          // 右上侧原生地图图层悬浮控件组（全部触控热区 >= 44x44dp，避让横屏右侧安全区）
           Positioned(
             top: padding.top + 10,
-            right: 16,
+            right: 16 + padding.right,
             child: Column(
               children: [
                 _FloatingMapButton(
@@ -308,23 +308,38 @@ class _MapVerificationPageState extends State<MapVerificationPage> {
             ),
           ),
 
-          // 右下跟随抽屉顶边避让的回中按钮（单手拇指热区 >= 44x44dp）
-          Positioned(
-            right: 16,
-            bottom: (screenHeight * _sheetExtent + 14)
-                .clamp(140.0, screenHeight * 0.72),
-            child: _FloatingMapButton(
-              icon: Icons.my_location_rounded,
-              tooltip: '回中定位',
-              onTap: () {
-                _controller.moveCamera(
-                  target: _chengduCenter,
-                  zoom: 15.5,
-                  topOverlayHeight: padding.top + 64,
-                  bottomOverlayHeight: screenHeight * _sheetExtent,
-                );
-              },
-            ),
+          // 右下跟随抽屉顶边避让的回中按钮（由插件 computeFloatingControlLayout 统一计算版权安全区净空）
+          Builder(
+            builder: (context) {
+              final controlLayout = _controller.computeFloatingControlLayout(
+                bottomPanelHeight: screenHeight * _sheetExtent,
+                stageHeight: screenHeight,
+                topSafeClearance: padding.top + 64,
+                controlHeight: 44.0,
+              );
+              return Positioned(
+                right: 16 + padding.right,
+                bottom: controlLayout.bottomOffset,
+                child: IgnorePointer(
+                  ignoring: !controlLayout.isVisible,
+                  child: Opacity(
+                    opacity: controlLayout.opacity,
+                    child: _FloatingMapButton(
+                      icon: Icons.my_location_rounded,
+                      tooltip: '回中定位',
+                      onTap: () {
+                        _controller.moveCamera(
+                          target: _chengduCenter,
+                          zoom: 15.5,
+                          topOverlayHeight: padding.top + 64,
+                          bottomOverlayHeight: screenHeight * _sheetExtent,
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
 
           // 底部原生半屏抽屉（AlwaysScrollable + 独立手柄手势，双端 100% 可拖拽）
