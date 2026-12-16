@@ -1306,42 +1306,46 @@ class _ClusteredMarkerLayer extends StatelessWidget {
           c.sumLng / count,
         );
         final badgeSize = count >= 100 ? 42.0 : (count >= 10 ? 38.0 : 34.0);
+        final hitSize = math.max(44.0, badgeSize);
         final label = count > 99 ? '99+' : '$count';
         result.add(
           fmap.Marker(
             point: centerDisplay,
-            width: badgeSize,
-            height: badgeSize,
+            width: hitSize,
+            height: hitSize,
             alignment: Alignment.center,
             child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
               onTap: () => onClusterTap(c.members, centerDisplay),
-              child: Container(
-                width: badgeSize,
-                height: badgeSize,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: const Color(0xFFFF6A00),
-                  border: Border.all(
-                    color: const Color(0xFFFFFFFF),
-                    width: 2.2,
-                  ),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: Color(0x4D000000),
-                      blurRadius: 6,
-                      offset: Offset(0, 2),
+              child: Center(
+                child: Container(
+                  width: badgeSize,
+                  height: badgeSize,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: const Color(0xFFFF6A00),
+                    border: Border.all(
+                      color: const Color(0xFFFFFFFF),
+                      width: 2.2,
                     ),
-                  ],
-                ),
-                alignment: Alignment.center,
-                child: Text(
-                  label,
-                  style: const TextStyle(
-                    color: Color(0xFFFFFFFF),
-                    fontSize: 13.0,
-                    fontWeight: FontWeight.w800,
-                    height: 1.0,
-                    decoration: TextDecoration.none,
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x4D000000),
+                        blurRadius: 6,
+                        offset: Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    label,
+                    style: const TextStyle(
+                      color: Color(0xFFFFFFFF),
+                      fontSize: 13.0,
+                      fontWeight: FontWeight.w800,
+                      height: 1.0,
+                      decoration: TextDecoration.none,
+                    ),
                   ),
                 ),
               ),

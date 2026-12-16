@@ -2,6 +2,11 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.15] - 2026-12-17
+
+### Fixed
+- **瓦片/Android 端聚合徽章点击热区对齐 iOS**：`TileMapAdapter._ClusteredMarkerLayer` 将聚合点 `fmap.Marker` 外层点击热区保底设为 `44.0dp`（配合 `HitTestBehavior.opaque` 居中渲染 `34/38/42dp` 视觉徽章），消除小簇聚合点易误触底图的问题。
+
 ## [0.6.14] - 2026-12-16
 
 ### Fixed
