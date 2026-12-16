@@ -37,7 +37,7 @@ dependencies:
   cn_universal_map:
     git:
       url: https://github.com/wee91681-ops/cn_universal_map.git
-      ref: v0.6.14
+      ref: v0.6.15
 ```
 
 ### iOS 端原生配置（宿主）
@@ -410,6 +410,7 @@ Row(
 | `showTraffic` | `bool` | `false` | 实时路况开关（需 `capabilities.supportsTraffic`） |
 | `mapStyle` | `MapStyle` | `standard` | 标准底图 / 卫星影像 |
 | `attributionBottomInset` | `double` | `0.0` | 静态法律水印安全底边距（与相机数学中心解耦，仅作合规避让） |
+| `attributionTopSafeClearance` | `double?` | `null` | 可选顶部安全净空（供 iOS 原生 `layoutMargins` 上界钳制与 Dart `computeBottomSafeMetrics` 严格对齐） |
 | `tileSourceConfig` | `TileSourceConfig?` | 全局配置 | 瓦片源配置（支持响应式热切换） |
 | `enginePreference` | `MapEnginePreference?` | `auto` | 引擎路由策略（`auto` / `tileOnly`） |
 | `adapterOverride` | `MapSDKAdapter?` | `null` | 可选自定义适配器注入（单测或扩展第三方矢量引擎） |
@@ -433,7 +434,10 @@ Row(
 | `syncNavigationFrame(NavigationFrameUpdate)` | 命令式单通道原子同步 3D 跟车相机、独立导航车标与双段折线进度（零业务树重建） |
 | `clearNavigationSession({polylineId, resetPitchToZero})` | 清理导航态、隐藏车标并复位折线与 3D 俯仰角 |
 | `onUserCameraTakeover` | 原生/瓦片用户手势接管事件流（发射被中断的 `releasedFollowToken`） |
-| `capabilities` | 只读 `MapCapabilities` 能力快照（含 `supports3DPitch`、`supportsNavigationPuck`） |
+| `capabilities` | 只读 `MapCapabilities` 能力快照（含 `supports3DPitch`、`supportsNavigationPuck`、`attributionBandHeight`） |
+| `capabilitiesListenable` | `ValueListenable<MapCapabilities>`，便于宿主响应式订阅引擎能力变化 |
+| `computeBottomSafeMetrics(...)` | 基于底部面板高度计算跨端统一 `MapBottomSafeMetrics`（含水印底边距、悬浮控件安全底边与相机净底部遮挡） |
+| `computeFloatingControlLayout(...)` | 计算悬浮控件相对底部面板与顶部安全区的避让定位与渐隐透明度（返回 `MapFloatingControlLayout`） |
 | `isAttached` | 是否已绑定活跃底层引擎 |
 | `dispose()` | 释放控制器及关联资源 |
 
