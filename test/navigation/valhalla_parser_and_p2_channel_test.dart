@@ -325,7 +325,7 @@ void main() {
         provider: ExternalMapProvider.amap,
         destination: chengduWgs,
         destinationName: '天府广场',
-        appReferer: 'qiangdan_app',
+        appReferer: 'demo_app',
       );
       expect(amapOk, isTrue);
       final amapArgs = recordedCalls.last.arguments as Map<dynamic, dynamic>;
@@ -343,7 +343,7 @@ void main() {
         provider: ExternalMapProvider.baidu,
         gcjDestination: chengduGcj,
         destinationName: '天府广场',
-        appReferer: 'qiangdan_app',
+        appReferer: 'demo_app',
         isIOS: false,
       )!;
       expect(baiduUri.toString(), contains('coord_type=gcj02'));
@@ -352,10 +352,10 @@ void main() {
         provider: ExternalMapProvider.tencent,
         gcjDestination: chengduGcj,
         destinationName: '天府广场',
-        appReferer: 'qiangdan_app',
+        appReferer: 'demo_app',
         isIOS: true,
       )!;
-      expect(tencentUri.toString(), contains('referer=qiangdan_app'));
+      expect(tencentUri.toString(), contains('referer=demo_app'));
 
       // 2. 境外/香港坐标保持原始 WGS-84 零误偏
       const hkWgs = LatLng(22.2819, 114.1581);

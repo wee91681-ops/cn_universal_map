@@ -7,7 +7,7 @@ Unified China map Flutter plugin providing native iOS MapKit vector rendering (1
                        DESC
   s.homepage         = 'https://github.com/wee91681-ops/cn_universal_map'
   s.license          = { :file => '../LICENSE' }
-  s.author           = { 'cn_universal_map' => 'noreply@yazihe.cn' }
+  s.author           = { 'cn_universal_map' => 'wee91681-ops@users.noreply.github.com' }
   s.source           = { :path => '.' }
   # 与 SwiftPM 共享同一套 Swift 源码目录，零文件重复
   s.source_files     = 'cn_universal_map/Sources/cn_universal_map/**/*'
