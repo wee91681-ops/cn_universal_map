@@ -16,6 +16,7 @@ import 'nav_models.dart';
 class NavSessionState {
   final NavState navState;
   final bool isFollowingCamera;
+  final bool isOverview;
   final bool isAppInForeground;
   final bool isReroutingInFlight;
 
@@ -27,6 +28,7 @@ class NavSessionState {
   const NavSessionState({
     required this.navState,
     this.isFollowingCamera = true,
+    this.isOverview = false,
     this.isAppInForeground = true,
     this.isReroutingInFlight = false,
     this.degradedGuidePolyline,
@@ -37,6 +39,7 @@ class NavSessionState {
   NavSessionState copyWith({
     NavState? navState,
     bool? isFollowingCamera,
+    bool? isOverview,
     bool? isAppInForeground,
     bool? isReroutingInFlight,
     MapPolyline? degradedGuidePolyline,
@@ -47,6 +50,7 @@ class NavSessionState {
     return NavSessionState(
       navState: navState ?? this.navState,
       isFollowingCamera: isFollowingCamera ?? this.isFollowingCamera,
+      isOverview: isOverview ?? this.isOverview,
       isAppInForeground: isAppInForeground ?? this.isAppInForeground,
       isReroutingInFlight: isReroutingInFlight ?? this.isReroutingInFlight,
       degradedGuidePolyline: clearDegradedGuide
@@ -165,6 +169,7 @@ class NavSessionController
     _currentFollowToken = renderer.nextNavigationFollowToken();
     _stateNotifier.value = _stateNotifier.value.copyWith(
       isFollowingCamera: true,
+      isOverview: false,
     );
     if (locationStream != null) {
       _locationSub?.cancel();
@@ -215,13 +220,24 @@ class NavSessionController
     }
   }
 
-  /// 用户拖拽地图进入自由浏览态后，点击「回到车标」或超时自动恢复跟车视角。
+  /// 进入全程路线全览态（暂停自动跟车且不触发超时自动回正，供用户查看全程路线是否绕路）。
+  void enterOverview() {
+    if (_isDisposed) return;
+    _cancelAutoResumeFollowTimer();
+    _stateNotifier.value = _stateNotifier.value.copyWith(
+      isFollowingCamera: false,
+      isOverview: true,
+    );
+  }
+
+  /// 用户拖拽地图进入自由浏览态或处于全览态后，点击「回车头」或超时自动恢复跟车视角。
   void resumeFollow({bool immediate = false}) {
     if (_isDisposed) return;
     _cancelAutoResumeFollowTimer();
     _currentFollowToken = renderer.nextNavigationFollowToken();
     _stateNotifier.value = _stateNotifier.value.copyWith(
       isFollowingCamera: true,
+      isOverview: false,
     );
     if (_isSessionActive && value.isAppInForeground) {
       _dispatchRenderFrame(immediate: immediate);
@@ -362,7 +378,7 @@ class NavSessionController
     if (_isSessionActive) {
       // 切回前台瞬间以 Duration.zero 补发一帧全量快照瞬时对齐
       _dispatchRenderFrame(immediate: true);
-      if (!value.isFollowingCamera) {
+      if (!value.isFollowingCamera && !value.isOverview) {
         _scheduleAutoResumeFollow();
       }
     }
@@ -395,6 +411,7 @@ class NavSessionController
     if (_isDisposed) return;
     _stateNotifier.value = value.copyWith(
       navState: value.navState.copyWith(status: NavStatus.idle),
+      isOverview: false,
       isReroutingInFlight: false,
       clearDegradedGuide: true,
     );
@@ -448,6 +465,7 @@ class NavSessionController
     if (_isDisposed ||
         !_isSessionActive ||
         !value.isAppInForeground ||
+        value.isOverview ||
         delay == null ||
         delay <= Duration.zero) {
       return;
@@ -457,7 +475,8 @@ class NavSessionController
       if (_isDisposed ||
           !_isSessionActive ||
           !value.isAppInForeground ||
-          value.isFollowingCamera) {
+          value.isFollowingCamera ||
+          value.isOverview) {
         return;
       }
       resumeFollow(immediate: false);
@@ -467,7 +486,10 @@ class NavSessionController
   void _handleUserTakeover(int releasedToken) {
     if (_isDisposed) return;
     if (releasedToken == _currentFollowToken && value.isFollowingCamera) {
-      _stateNotifier.value = value.copyWith(isFollowingCamera: false);
+      _stateNotifier.value = value.copyWith(
+        isFollowingCamera: false,
+        isOverview: false,
+      );
       _scheduleAutoResumeFollow();
     }
   }

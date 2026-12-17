@@ -175,5 +175,45 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(renderer.dispatchedFrames, greaterThan(framesBefore));
     });
+
+    test('enterOverview disables auto-resume and persists across lifecycle until resumeFollow',
+        () async {
+      final renderer = _FakeNavRenderer();
+      final session = NavSessionController(
+        initialRoute: _sampleRoute(),
+        renderer: renderer,
+        autoResumeFollowDuration: const Duration(milliseconds: 50),
+        observeAppLifecycle: false,
+      );
+      addTearDown(() {
+        session.dispose();
+        renderer.dispose();
+      });
+
+      session.start();
+      expect(session.value.isFollowingCamera, isTrue);
+      expect(session.value.isOverview, isFalse);
+
+      session.enterOverview();
+      expect(session.value.isFollowingCamera, isFalse);
+      expect(session.value.isOverview, isTrue);
+
+      // 超时窗口后仍保持全览态，不会意外弹回跟车
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(session.value.isFollowingCamera, isFalse);
+      expect(session.value.isOverview, isTrue);
+
+      // 切后台再切前台仍保持全览态
+      session.setAppForeground(false);
+      session.setAppForeground(true);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(session.value.isFollowingCamera, isFalse);
+      expect(session.value.isOverview, isTrue);
+
+      // 显式点击回车头后恢复跟车并退出全览态
+      session.resumeFollow(immediate: true);
+      expect(session.value.isFollowingCamera, isTrue);
+      expect(session.value.isOverview, isFalse);
+    });
   });
 }
