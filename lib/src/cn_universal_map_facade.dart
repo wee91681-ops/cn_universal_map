@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'adapters/cached_tile_provider.dart';
 import 'config/map_plugin_config.dart';
@@ -31,11 +34,74 @@ class CnUniversalMap {
   /// 插件内置默认瓦片磁盘缓存目录标识（位于系统临时目录下）。
   static String get defaultTileCacheKey => CachedTileProvider.defaultCacheKey;
 
+  /// 统计当前瓦片缓存目录（及可选 [extraCacheKeys] 遗留目录）的总磁盘占用字节数。
+  ///
+  /// [tempDirOverride] 仅供单元测试注入临时目录，生产环境默认使用系统临时目录。
+  static Future<int> getTileCacheSizeBytes({
+    Iterable<String> extraCacheKeys = const <String>[],
+    Directory? tempDirOverride,
+  }) async {
+    final baseDir = tempDirOverride ?? await getTemporaryDirectory();
+    final keys = <String>{
+      defaultTileCacheKey,
+      ...extraCacheKeys.where((k) => k.isNotEmpty),
+    };
+    int totalBytes = 0;
+    for (final key in keys) {
+      final cacheDir = Directory(
+        '${baseDir.path}${Platform.pathSeparator}$key',
+      );
+      if (!await cacheDir.exists()) continue;
+      await for (final entity in cacheDir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is File) {
+          try {
+            totalBytes += await entity.length();
+          } catch (e) {
+            log(
+              MapLogLevel.debug,
+              '[CnUniversalMap] 读取缓存文件大小失败，已跳过: ${entity.path}',
+              e,
+            );
+          }
+        }
+      }
+    }
+    return totalBytes;
+  }
+
+  /// 清理指定的额外/遗留瓦片缓存目录（位于系统临时目录下）。
+  static Future<void> clearExtraTileCacheDirs(
+    Iterable<String> extraCacheKeys, {
+    Directory? tempDirOverride,
+  }) async {
+    final validKeys = extraCacheKeys.where((k) => k.isNotEmpty).toSet();
+    if (validKeys.isEmpty) return;
+    final baseDir = tempDirOverride ?? await getTemporaryDirectory();
+    for (final key in validKeys) {
+      final dir = Directory('${baseDir.path}${Platform.pathSeparator}$key');
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    }
+  }
+
   /// 清空当前生效的地图瓦片磁盘缓存（优先清理自定义 `cacheManager`，否则清理插件默认缓存）。
-  static Future<void> clearTileCache() async {
+  ///
+  /// 如宿主存在历史遗留缓存目录，可通过 [extraCacheKeys] 一并清理。
+  static Future<void> clearTileCache({
+    Iterable<String> extraCacheKeys = const <String>[],
+    Directory? tempDirOverride,
+  }) async {
     final manager = _config.defaultTileSource?.cacheManager ??
         CachedTileProvider.sharedDefaultCacheManager;
     await manager.emptyCache();
+    await clearExtraTileCacheDirs(
+      extraCacheKeys,
+      tempDirOverride: tempDirOverride,
+    );
   }
 
   /// 同步国内个保法隐私合规状态。

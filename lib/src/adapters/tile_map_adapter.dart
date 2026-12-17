@@ -1101,7 +1101,13 @@ class _TileMapWidgetState extends State<_TileMapWidget>
     double currentZoom = 15.0;
     try {
       currentZoom = _mapController.camera.zoom;
-    } catch (_) {}
+    } catch (e) {
+      CnUniversalMap.log(
+        MapLogLevel.debug,
+        '[TileMapAdapter] 读取当前缩放级别失败，回退默认缩放 15.0',
+        e,
+      );
+    }
 
     if (isCoLocated || currentZoom >= 17.5) {
       widget.onClusterTap?.call(members.map((m) => m.id).toList(growable: false));
