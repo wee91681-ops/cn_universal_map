@@ -943,6 +943,27 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             }
             result(nil)
 
+        case "navigation#calculateDirections":
+            guard let originLat = (args["originLat"] as? NSNumber)?.doubleValue,
+                  let originLng = (args["originLng"] as? NSNumber)?.doubleValue,
+                  let destLat = (args["destLat"] as? NSNumber)?.doubleValue,
+                  let destLng = (args["destLng"] as? NSNumber)?.doubleValue else {
+                result(nil)
+                return
+            }
+            let mode = (args["mode"] as? String) ?? "driving"
+            AppleMapDirectionsHelper.calculateDirections(
+                originLat: originLat,
+                originLng: originLng,
+                destLat: destLat,
+                destLng: destLng,
+                mode: mode
+            ) { payload in
+                DispatchQueue.main.async {
+                    result(payload)
+                }
+            }
+
         case "map#dispose":
             disposeResources()
             result(nil)
