@@ -16,6 +16,22 @@ import '../types/map_types.dart';
 class CoordTransform {
   CoordTransform._();
 
+  /// 安全解析经纬度数值（兼容 `num` 与 `String`）。
+  static double? parseCoordValue(dynamic raw) {
+    if (raw is num) return raw.toDouble();
+    if (raw is String) return double.tryParse(raw.trim());
+    return null;
+  }
+
+  /// 校验 WGS-84 坐标是否合法（有限值、合法经纬度范围、且非 `(0, 0)` 占位脏值）。
+  static bool isValidWgs84(double? lat, double? lng) {
+    if (lat == null || lng == null || !lat.isFinite || !lng.isFinite) {
+      return false;
+    }
+    if (lat.abs() > 90.0 || lng.abs() > 180.0) return false;
+    return lat.abs() >= 1e-6 || lng.abs() >= 1e-6;
+  }
+
   static const double _pi = 3.1415926535897932384626;
   static const double _a = 6378245.0;
   static const double _ee = 0.00669342162296594323;

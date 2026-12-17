@@ -1,7 +1,6 @@
 import 'dart:math' as math;
-import 'dart:ui' show Size;
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show EdgeInsets, Size, immutable;
 
 import '../types/map_types.dart';
 
@@ -31,6 +30,42 @@ class MapViewportBounds {
       maxLat: (maxLat + padLat).clamp(-90.0, 90.0),
       minLng: (minLng - padLng).clamp(-180.0, 180.0),
       maxLng: (maxLng + padLng).clamp(-180.0, 180.0),
+    );
+  }
+
+  /// 按屏幕像素安全内边距收缩经纬度可视矩形，避免气泡在屏幕四边被裁切或被顶/底浮层遮挡。
+  MapViewportBounds insetByPadding({
+    required Size viewportSize,
+    required EdgeInsets padding,
+  }) {
+    if (viewportSize.width <= 0 ||
+        viewportSize.height <= 0 ||
+        padding == EdgeInsets.zero) {
+      return this;
+    }
+
+    final latSpan = (maxLat - minLat).abs();
+    final lngSpan = (maxLng - minLng).abs();
+    if (latSpan <= 0 || lngSpan <= 0) return this;
+
+    final leftRatio = (padding.left / viewportSize.width).clamp(0.0, 0.45);
+    final rightRatio = (padding.right / viewportSize.width).clamp(0.0, 0.45);
+    final topRatio = (padding.top / viewportSize.height).clamp(0.0, 0.45);
+    final bottomRatio = (padding.bottom / viewportSize.height).clamp(0.0, 0.45);
+
+    final nextMinLat = minLat + latSpan * bottomRatio;
+    final nextMaxLat = maxLat - latSpan * topRatio;
+    final nextMinLng = minLng + lngSpan * leftRatio;
+    final nextMaxLng = maxLng - lngSpan * rightRatio;
+
+    if (nextMinLat >= nextMaxLat || nextMinLng >= nextMaxLng) {
+      return this;
+    }
+    return MapViewportBounds(
+      minLat: nextMinLat,
+      maxLat: nextMaxLat,
+      minLng: nextMinLng,
+      maxLng: nextMaxLng,
     );
   }
 

@@ -106,8 +106,70 @@ class TileSourceConfig {
     this.isTms = false,
   });
 
-  /// 默认高德标准栅格瓦片配置（GCJ-02，四子节点并发 + 高清 2x）。
+  /// 默认高德标准栅格瓦片配置（GCJ-02，四子节点并发 + 高清 2x + 可选卫星层）。
   factory TileSourceConfig.amapDefault({
+    String userAgentPackageName = 'cn.universal.map',
+    Map<String, String> headers = const {},
+    BaseCacheManager? cacheManager,
+    TileProvider? tileProviderOverride,
+    int maxNativeZoom = 18,
+    bool enableSatellite = true,
+  }) {
+    return TileSourceConfig(
+      baseUrlTemplate:
+          'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=7&x={x}&y={y}&z={z}',
+      satelliteUrlTemplate: enableSatellite
+          ? 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}'
+          : null,
+      subdomains: const ['1', '2', '3', '4'],
+      coordSystem: TileCoordSystem.gcj02,
+      userAgentPackageName: userAgentPackageName,
+      headers: headers,
+      cacheManager: cacheManager,
+      tileProviderOverride: tileProviderOverride,
+      maxNativeZoom: maxNativeZoom,
+    );
+  }
+
+  /// 天地图标准 WMTS 瓦片配置（WGS-84，含矢量注记层与卫星影像层）。
+  ///
+  /// 若 [apiKey] 为空，自动回退至 [TileSourceConfig.amapDefault] 以防持续 403。
+  factory TileSourceConfig.tianditu({
+    required String apiKey,
+    String userAgentPackageName = 'cn.universal.map',
+    Map<String, String> headers = const {},
+    BaseCacheManager? cacheManager,
+    TileProvider? tileProviderOverride,
+    int maxNativeZoom = 18,
+  }) {
+    final trimmedKey = apiKey.trim();
+    if (trimmedKey.isEmpty) {
+      return TileSourceConfig.amapDefault(
+        userAgentPackageName: userAgentPackageName,
+        cacheManager: cacheManager,
+        tileProviderOverride: tileProviderOverride,
+        maxNativeZoom: maxNativeZoom,
+      );
+    }
+    return TileSourceConfig(
+      baseUrlTemplate:
+          'https://t{s}.tianditu.gov.cn/vec_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=vec&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=$trimmedKey',
+      satelliteUrlTemplate:
+          'https://t{s}.tianditu.gov.cn/img_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=img&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=$trimmedKey',
+      annotationUrlTemplate:
+          'https://t{s}.tianditu.gov.cn/cva_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=cva&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=$trimmedKey',
+      subdomains: const ['0', '1', '2', '3', '4', '5', '6', '7'],
+      coordSystem: TileCoordSystem.wgs84,
+      userAgentPackageName: userAgentPackageName,
+      headers: headers,
+      cacheManager: cacheManager,
+      tileProviderOverride: tileProviderOverride,
+      maxNativeZoom: maxNativeZoom,
+    );
+  }
+
+  /// 腾讯标准栅格瓦片配置（GCJ-02，TMS 反向 Y 轴编码）。
+  factory TileSourceConfig.tencent({
     String userAgentPackageName = 'cn.universal.map',
     Map<String, String> headers = const {},
     BaseCacheManager? cacheManager,
@@ -116,14 +178,15 @@ class TileSourceConfig {
   }) {
     return TileSourceConfig(
       baseUrlTemplate:
-          'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=7&x={x}&y={y}&z={z}',
-      subdomains: const ['1', '2', '3', '4'],
+          'https://rt{s}.map.gtimg.com/tile?z={z}&x={x}&y={y}&type=vector&styleid=0',
+      subdomains: const ['0', '1', '2', '3'],
       coordSystem: TileCoordSystem.gcj02,
       userAgentPackageName: userAgentPackageName,
       headers: headers,
       cacheManager: cacheManager,
       tileProviderOverride: tileProviderOverride,
       maxNativeZoom: maxNativeZoom,
+      isTms: true,
     );
   }
 

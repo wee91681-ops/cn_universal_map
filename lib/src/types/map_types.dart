@@ -10,7 +10,7 @@ class LatLng {
 
   const LatLng(this.latitude, this.longitude);
 
-  /// 坐标合法性校验（非 NaN、非零点、位于有效经纬度范围内）。
+  /// 坐标合法性校验（非 NaN、非 `(0, 0)` 占位脏值、位于有效经纬度范围内）。
   bool get isValid =>
       latitude.isFinite &&
       longitude.isFinite &&
@@ -18,7 +18,7 @@ class LatLng {
       latitude <= 90.0 &&
       longitude >= -180.0 &&
       longitude <= 180.0 &&
-      !(latitude == 0.0 && longitude == 0.0);
+      (latitude.abs() >= 1e-6 || longitude.abs() >= 1e-6);
 
   @override
   bool operator ==(Object other) {

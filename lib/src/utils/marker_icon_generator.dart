@@ -61,6 +61,15 @@ class MarkerIconGenerator {
     _inFlight.clear();
   }
 
+  /// 同步读取已缓存的气泡图标（未命中返回 null，命中时刷新 LRU 热度）。
+  ({MapIcon icon, Size logicalSize})? getCached(String cacheKey) {
+    final cached = _cache.remove(cacheKey);
+    if (cached != null) {
+      _cache[cacheKey] = cached;
+    }
+    return cached;
+  }
+
   /// 将文本绘制为带底部小三角指针的胶囊气泡 [MapIcon] 与推荐逻辑尺寸。
   Future<({MapIcon icon, Size logicalSize})> createTextBubble({
     required String text,
@@ -106,6 +115,7 @@ class MarkerIconGenerator {
           fontSize: style.fontSize,
           fontWeight: style.fontWeight,
           height: 1.15,
+          fontFeatures: const [ui.FontFeature.tabularFigures()],
         ),
       ),
       textDirection: TextDirection.ltr,
@@ -118,39 +128,56 @@ class MarkerIconGenerator {
       textPainter.layout();
       final bodyWidth = textPainter.width + style.padding.horizontal;
       final bodyHeight = textPainter.height + style.padding.vertical;
-      final totalWidth = bodyWidth + style.borderWidth * 2 + 4.0;
+      const shadowPad = 3.0;
+      final totalWidth = bodyWidth + (style.borderWidth + shadowPad) * 2;
       final totalHeight =
-          bodyHeight + style.pointerHeight + style.borderWidth * 2 + 4.0;
+          bodyHeight +
+          style.pointerHeight +
+          (style.borderWidth + shadowPad) * 2;
 
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
       canvas.scale(dpr, dpr);
 
+      // 严格水平居中，确保 anchor(0.5, 1.0) 与尖角顶点 tipX 像素级重合
       final bodyRect = Rect.fromLTWH(
-        style.borderWidth + 2.0,
-        style.borderWidth + 1.0,
+        (totalWidth - bodyWidth) * 0.5,
+        style.borderWidth + shadowPad * 0.5,
         bodyWidth,
         bodyHeight,
       );
-      final rrect = RRect.fromRectAndRadius(
-        bodyRect,
-        Radius.circular(style.borderRadius),
-      );
+      final pillPath = Path()
+        ..addRRect(
+          RRect.fromRectAndRadius(bodyRect, Radius.circular(style.borderRadius)),
+        );
 
-      final bubblePath = Path()..addRRect(rrect);
+      Path bubblePath = pillPath;
       if (style.pointerHeight > 0) {
-        final tipX = bodyRect.center.dx;
+        final tipX = totalWidth * 0.5;
         final tipY = bodyRect.bottom + style.pointerHeight;
-        final pointerHalfWidth = style.pointerHeight * 0.85;
-        bubblePath
-          ..moveTo(tipX - pointerHalfWidth, bodyRect.bottom - 1.0)
+        final pointerHalfWidth = style.pointerHeight * 0.95;
+        final pointerPath = Path()
+          ..moveTo(tipX - pointerHalfWidth, bodyRect.bottom - 2.0)
           ..lineTo(tipX, tipY)
-          ..lineTo(tipX + pointerHalfWidth, bodyRect.bottom - 1.0)
+          ..lineTo(tipX + pointerHalfWidth, bodyRect.bottom - 2.0)
           ..close();
+        bubblePath = Path.combine(PathOperation.union, pillPath, pointerPath);
       }
 
       // 轻微阴影增强地图底图上的对比度
-      canvas.drawShadow(bubblePath, const Color(0x59000000), 3.0, false);
+      canvas.drawShadow(bubblePath, const Color(0x52000000), 3.0, false);
+
+      // 先画 2× 外描边，再盖实心填充：白边 100% 落在轮廓外侧，无接缝白线且不侵占尖角内部
+      if (style.borderColor != null && style.borderWidth > 0) {
+        final strokePaint = Paint()
+          ..color = style.borderColor!
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = style.borderWidth * 2
+          ..strokeJoin = StrokeJoin.round
+          ..strokeCap = StrokeCap.round
+          ..isAntiAlias = true;
+        canvas.drawPath(bubblePath, strokePaint);
+      }
 
       final fillPaint = Paint()
         ..color = style.backgroundColor
@@ -158,20 +185,11 @@ class MarkerIconGenerator {
         ..isAntiAlias = true;
       canvas.drawPath(bubblePath, fillPaint);
 
-      if (style.borderColor != null && style.borderWidth > 0) {
-        final strokePaint = Paint()
-          ..color = style.borderColor!
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = style.borderWidth
-          ..isAntiAlias = true;
-        canvas.drawPath(bubblePath, strokePaint);
-      }
-
       textPainter.paint(
         canvas,
         Offset(
-          bodyRect.left + style.padding.left,
-          bodyRect.top + style.padding.top,
+          bodyRect.left + (bodyWidth - textPainter.width) * 0.5,
+          bodyRect.top + (bodyHeight - textPainter.height) * 0.5,
         ),
       );
 
