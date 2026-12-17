@@ -199,7 +199,13 @@ class _CachedTileImageProvider
       if (hasCachedFile) {
         // 清理 0 字节或损坏的磁盘缓存文件，避免 30 天内持续解码失败
         unawaited(
-          key.cacheManager.removeFile(key.url).catchError((Object _) {}),
+          key.cacheManager.removeFile(key.url).catchError((Object e) {
+            CnUniversalMap.log(
+              MapLogLevel.debug,
+              '[CachedTileProvider] 清理损坏瓦片缓存失败: ${key.url}',
+              e,
+            );
+          }),
         );
       }
       CnUniversalMap.log(

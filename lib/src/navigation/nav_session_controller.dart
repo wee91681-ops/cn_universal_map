@@ -292,7 +292,18 @@ class NavSessionController
       latestVoice = voice;
       final consumer = onVoiceEvent;
       if (consumer != null) {
-        unawaited(Future<void>.sync(() => consumer(voice)));
+        unawaited(
+          Future<void>.sync(() => consumer(voice)).catchError(
+            (Object error, StackTrace stackTrace) {
+              CnUniversalMap.log(
+                MapLogLevel.warning,
+                '[NavSessionController] 语音事件回调异常',
+                error,
+                stackTrace,
+              );
+            },
+          ),
+        );
       }
     }
 
@@ -381,6 +392,7 @@ class NavSessionController
     _rerouteRequestSeq++;
     await _locationSub?.cancel();
     _locationSub = null;
+    if (_isDisposed) return;
     _stateNotifier.value = value.copyWith(
       navState: value.navState.copyWith(status: NavStatus.idle),
       isReroutingInFlight: false,
@@ -413,7 +425,13 @@ class NavSessionController
               polylineId: routePolylineId,
               resetPitchToZero: true,
             )
-            .catchError((Object _) {}),
+            .catchError((Object e) {
+          CnUniversalMap.log(
+            MapLogLevel.debug,
+            '[NavSessionController] 销毁时清理底层导航渲染态失败',
+            e,
+          );
+        }),
       );
     }
     _stateNotifier.dispose();

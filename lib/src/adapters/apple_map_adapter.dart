@@ -734,9 +734,13 @@ class _AppleMapPlatformWidgetState extends State<_AppleMapPlatformWidget> {
     if (channel != null) {
       channel.setMethodCallHandler(null);
       unawaited(
-        channel
-            .invokeMethod<void>('map#dispose')
-            .catchError((Object _) {}),
+        channel.invokeMethod<void>('map#dispose').catchError((Object e) {
+          CnUniversalMap.log(
+            MapLogLevel.debug,
+            '[AppleMapAdapter] 销毁原生视图通道失败',
+            e,
+          );
+        }),
       );
     }
     backend?.dispose();
