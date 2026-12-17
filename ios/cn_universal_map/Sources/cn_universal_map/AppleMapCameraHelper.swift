@@ -201,9 +201,10 @@ enum AppleMapCameraHelper {
             rect.size.height = minRectHeight
         }
 
-        if resetRotation && abs(mapView.camera.heading) > 0.01,
+        if resetRotation && (abs(mapView.camera.heading) > 0.01 || mapView.camera.pitch > 0.1),
            let resetCam = mapView.camera.copy() as? MKMapCamera {
             resetCam.heading = 0.0
+            resetCam.pitch = 0.0
             mapView.setCamera(resetCam, animated: false)
         }
         mapView.setVisibleMapRect(rect, edgePadding: residualPadding, animated: animated)
