@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import 'adapters/cached_tile_provider.dart';
 import 'config/map_plugin_config.dart';
 
 /// `cn_universal_map` 插件全局配置与隐私合规门面。
@@ -25,6 +26,16 @@ class CnUniversalMap {
   /// 配置插件全局默认参数（日志回调、默认瓦片源、降级策略、API Key 等）。
   static void configure(MapPluginConfig config) {
     _config = config;
+  }
+
+  /// 插件内置默认瓦片磁盘缓存目录标识（位于系统临时目录下）。
+  static String get defaultTileCacheKey => CachedTileProvider.defaultCacheKey;
+
+  /// 清空当前生效的地图瓦片磁盘缓存（优先清理自定义 `cacheManager`，否则清理插件默认缓存）。
+  static Future<void> clearTileCache() async {
+    final manager = _config.defaultTileSource?.cacheManager ??
+        CachedTileProvider.sharedDefaultCacheManager;
+    await manager.emptyCache();
   }
 
   /// 同步国内个保法隐私合规状态。

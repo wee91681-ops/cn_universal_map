@@ -15,14 +15,15 @@ import '../config/map_plugin_config.dart';
 /// 注意：`dispose()` 不会关闭外部传入或全局共享的 [BaseCacheManager]，因此安全支持
 /// `TileLayer` 图层热切换与多图层（底图 + 注记层）独立挂载。
 class CachedTileProvider extends TileProvider {
-  static const String _defaultCacheKey = 'cn_universal_map_tiles_v1';
+  /// 插件内置瓦片离线缓存目录/数据库标识。
+  static const String defaultCacheKey = 'cn_universal_map_tiles_v1';
   static BaseCacheManager? _sharedDefaultCacheManager;
 
   /// 插件内置懒加载共享瓦片磁盘缓存单例（保留 30 天，上限 6000 张瓦片）。
   static BaseCacheManager get sharedDefaultCacheManager {
     return _sharedDefaultCacheManager ??= CacheManager(
       Config(
-        _defaultCacheKey,
+        defaultCacheKey,
         stalePeriod: const Duration(days: 30),
         maxNrOfCacheObjects: 6000,
       ),

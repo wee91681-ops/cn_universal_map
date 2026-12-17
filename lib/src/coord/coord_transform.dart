@@ -157,14 +157,7 @@ class CoordTransform {
   /// Debug 模式异常坐标告警（零点、NaN 或越界）。
   static void debugValidateCoordinate(double lat, double lng, {String? label}) {
     if (!kDebugMode || !CnUniversalMap.config.enableDebugCoordGuard) return;
-    final isInvalid = !lat.isFinite ||
-        !lng.isFinite ||
-        lat < -90.0 ||
-        lat > 90.0 ||
-        lng < -180.0 ||
-        lng > 180.0 ||
-        (lat == 0.0 && lng == 0.0);
-    if (isInvalid) {
+    if (!isValidWgs84(lat, lng)) {
       CnUniversalMap.log(
         MapLogLevel.warning,
         '[CoordTransform] 检测到异常坐标${label != null ? "($label)" : ""}: lat=$lat, lng=$lng',
