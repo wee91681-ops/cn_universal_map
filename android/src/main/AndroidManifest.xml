@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Android 11+ (API 30-35) 外部导航地图软件包可见性声明（由 Gradle Manifest Merger 自动合并至宿主） -->
+    <!-- Android 11+ (API 30-35) 外部导航地图与系统 TTS 引擎包可见性声明（由 Gradle Manifest Merger 自动合并至宿主） -->
     <queries>
         <package android:name="com.autonavi.minimap" />
         <package android:name="com.baidu.BaiduMap" />
@@ -7,6 +7,9 @@
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="geo" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
     </queries>
 </manifest>
