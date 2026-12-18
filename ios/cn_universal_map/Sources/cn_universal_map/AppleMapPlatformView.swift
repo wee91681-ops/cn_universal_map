@@ -306,6 +306,8 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     private var systemTransitionDepth = 0
     private var lastCameraMoveHasGesture = false
     private var lastUserTouchTimestamp: CFTimeInterval = 0
+    /// 当前仍在飞行中的 2D 编程相机意图（覆盖 `.userControlled` 下的动画期，确保 `layoutMargins` / `bounds` 变更时不丢目标）。
+    private var inFlightProgrammaticSpec: CameraSpec?
 
     /// Trailing 节流（<= 30fps 且保证尾帧不丢）。
     private var lastMoveEmitTimestamp: CFTimeInterval = 0
@@ -547,6 +549,16 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                     )
                 }
 
+            case .userControlled where inFlightProgrammaticSpec != nil:
+                if let activeSpec = inFlightProgrammaticSpec {
+                    inFlightProgrammaticSpec = nil
+                    apiTransitionSeq &+= 1
+                    performProgrammaticMove {
+                        activeSpec.apply(to: ctx.mapView, animated: false)
+                    }
+                    debugLog("[Lifecycle] Resized during userControlled programmatic animation (\(newBounds.width)x\(newBounds.height)), reapplied spec")
+                }
+
             case .navigationFollowing, .guarding, .userControlled:
                 break
             }
@@ -679,6 +691,16 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         block()
     }
 
+    private func activeProgrammaticSpec() -> CameraSpec? {
+        if case let .animatingApi(spec, _) = cameraOwnership {
+            return spec
+        }
+        if apiTransitionDepth > 0 {
+            return inFlightProgrammaticSpec
+        }
+        return nil
+    }
+
     private func executeCameraSpec(_ spec: CameraSpec, animated: Bool) {
         guard let ctx = mountedContext else {
             pendingSpec?.cameraSpec = spec
@@ -691,10 +713,12 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         switch cameraOwnership {
         case let .guarding(_, _, corrections), let .animatingApi(_, corrections):
             cameraOwnership = .animatingApi(spec: spec, corrections: corrections)
+            inFlightProgrammaticSpec = animated ? spec : nil
             performProgrammaticMove {
                 spec.apply(to: mapView, animated: animated)
             }
             if apiTransitionDepth == 0, case let .animatingApi(activeSpec, activeCorrections) = cameraOwnership {
+                inFlightProgrammaticSpec = nil
                 // 同步已完成（animated == false）或原地 No-op 未起异步动画
                 if !animated || !activeSpec.isGrosslyViolated(by: mapView) {
                     let applied = AppliedCameraSnapshot.capture(from: mapView)
@@ -713,16 +737,24 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
             releasedFollowToken = max(releasedFollowToken, token)
             ctx.navigationController.stopCameraInterpolation()
             cameraOwnership = .userControlled
+            inFlightProgrammaticSpec = animated ? spec : nil
             performProgrammaticMove {
                 spec.apply(to: mapView, animated: animated)
+            }
+            if apiTransitionDepth == 0 {
+                inFlightProgrammaticSpec = nil
             }
             if apiTransitionSeq == preSeq {
                 emitSettledProgrammaticPayload(for: mapView)
             }
 
         case .userControlled:
+            inFlightProgrammaticSpec = animated ? spec : nil
             performProgrammaticMove {
                 spec.apply(to: mapView, animated: animated)
+            }
+            if apiTransitionDepth == 0 {
+                inFlightProgrammaticSpec = nil
             }
             if apiTransitionSeq == preSeq {
                 emitSettledProgrammaticPayload(for: mapView)
@@ -1041,32 +1073,51 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
                 let preCenter = AppleMapCameraHelper.physicalCenterCoordinate(for: mapView)
                 let preZoom = AppleMapCameraHelper.currentZoom(for: mapView)
                 let preHeading = mapView.camera.heading
+                let pendingAnimSpec = activeProgrammaticSpec()
                 performProgrammaticMove {
                     mapView.layoutMargins = targetMargins
                     mapView.layoutIfNeeded()
-                    if !hasActiveUserMapGesture(), apiTransitionDepth == 0 {
-                        switch cameraOwnership {
-                        case let .guarding(spec, _, corrections):
-                            spec.apply(to: mapView, animated: false)
-                            let refreshed = AppliedCameraSnapshot.capture(from: mapView)
-                            cameraOwnership = .guarding(
-                                spec: spec,
-                                applied: refreshed,
-                                corrections: corrections
-                            )
-                        case .userControlled:
-                            AppleMapCameraHelper.moveCamera(
-                                on: mapView,
-                                target: preCenter,
-                                zoom: preZoom,
-                                bearing: preHeading,
-                                resetRotation: abs(preHeading) < 0.01,
-                                animated: false,
-                                topOverlayHeight: 0.0,
-                                bottomOverlayHeight: 0.0
-                            )
-                        case .animatingApi, .navigationFollowing:
-                            break
+                    if !hasActiveUserMapGesture() {
+                        if let activeSpec = pendingAnimSpec {
+                            // 编程动画在途遭遇 layoutMargins 变更（如抽屉停稳与构图跨帧并发）：
+                            // 按新 layoutMargins 立即重定向目标，杜绝 MapKit 内部额外半距偏移。
+                            apiTransitionSeq &+= 1
+                            activeSpec.apply(to: mapView, animated: true)
+                            if apiTransitionDepth == 0 {
+                                inFlightProgrammaticSpec = nil
+                                if case let .animatingApi(spec, corrections) = cameraOwnership {
+                                    let refreshed = AppliedCameraSnapshot.capture(from: mapView)
+                                    cameraOwnership = .guarding(
+                                        spec: spec,
+                                        applied: refreshed,
+                                        corrections: corrections
+                                    )
+                                }
+                            }
+                        } else if apiTransitionDepth == 0 {
+                            switch cameraOwnership {
+                            case let .guarding(spec, _, corrections):
+                                spec.apply(to: mapView, animated: false)
+                                let refreshed = AppliedCameraSnapshot.capture(from: mapView)
+                                cameraOwnership = .guarding(
+                                    spec: spec,
+                                    applied: refreshed,
+                                    corrections: corrections
+                                )
+                            case .userControlled:
+                                AppleMapCameraHelper.moveCamera(
+                                    on: mapView,
+                                    target: preCenter,
+                                    zoom: preZoom,
+                                    bearing: preHeading,
+                                    resetRotation: abs(preHeading) < 0.01,
+                                    animated: false,
+                                    topOverlayHeight: 0.0,
+                                    bottomOverlayHeight: 0.0
+                                )
+                            case .animatingApi, .navigationFollowing:
+                                break
+                            }
                         }
                     }
                 }
@@ -1108,6 +1159,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         trailingMoveWorkItem?.cancel()
         trailingMoveWorkItem = nil
         pendingSpec = nil
+        inFlightProgrammaticSpec = nil
         containerView.onValidLayout = nil
         channel.setMethodCallHandler(nil)
 
@@ -1152,6 +1204,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
     }
 
     private func releaseNavigationFollowOnUserGesture() {
+        inFlightProgrammaticSpec = nil
         if case let .navigationFollowing(token) = cameraOwnership {
             cameraOwnership = .userControlled
             releasedFollowToken = max(releasedFollowToken, token)
@@ -1284,6 +1337,7 @@ final class AppleMapPlatformView: NSObject, FlutterPlatformView, MKMapViewDelega
         if effectiveHasGesture {
             releaseNavigationFollowOnUserGesture()
         } else if wasApiTransition && apiTransitionDepth == 0 {
+            inFlightProgrammaticSpec = nil
             // 编程接口动画正常落停：校验未被系统世界级重置劫持后，以动画终态刷新守卫快照
             if case let .animatingApi(spec, corrections) = cameraOwnership {
                 if spec.isGrosslyViolated(by: mapView), corrections < Self.maxGuardCorrections {

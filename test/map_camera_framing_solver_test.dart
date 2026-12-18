@@ -404,6 +404,47 @@ void main() {
         closeTo(appleMetrics.attributionBottomInset + 34.0 + 10.0, 1e-6),
       );
     });
+
+    test('高抽屉矮舞台（stageHeight < 320）保持纵向几何居中且顶部安全边 >= 16pt，不挤撞状态栏', () {
+      const viewport = Size(393, 852);
+      const topObs = 83.0;
+      const bottomObs = 540.0; // 净舞台高度 229pt (< 320)
+      const northPin = LatLng(30.9850, 104.2820);
+      const southPin = LatLng(30.9650, 104.2820);
+      final sol = MapCameraFramingSolver.solve(
+        viewportSize: viewport,
+        topObstruction: topObs,
+        bottomObstruction: bottomObs,
+        markers: const [
+          MapFramingMarker(
+            position: northPin,
+            width: 36,
+            height: 45,
+            anchor: Offset(0.5, 1.0),
+          ),
+          MapFramingMarker(
+            position: southPin,
+            width: 36,
+            height: 45,
+            anchor: Offset(0.5, 1.0),
+          ),
+        ],
+      );
+      expect(sol, isNotNull);
+      expect(sol!.safeContentRect.top, greaterThanOrEqualTo(topObs + 16.0));
+      expect(
+        sol.safeContentRect.bottom,
+        lessThanOrEqualTo(viewport.height - bottomObs - 16.0),
+      );
+      final northScreen = MapCameraFramingSolver.projectToScreen(
+        point: northPin,
+        cameraCenter: sol.targetCenter,
+        zoom: sol.targetZoom,
+        viewportSize: viewport,
+      );
+      // 针尖在 northScreen.dy，水滴顶部在 northScreen.dy - 45，必须完整落在 safeContentRect 内
+      expect(northScreen.dy - 45.0, greaterThanOrEqualTo(sol.safeContentRect.top - 0.5));
+    });
   });
 
   group('UniversalMapController.frameScene 与 resolveViewportBounds 集成单测', () {

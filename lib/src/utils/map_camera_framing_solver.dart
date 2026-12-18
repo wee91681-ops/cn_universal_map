@@ -421,7 +421,7 @@ class MapCameraFramingSolver {
 
     final shortSide = math.min(stageWidth, stageHeight);
     final hMargin = (stageWidth * 0.075).clamp(16.0, 56.0);
-    final vMargin = (shortSide * 0.085).clamp(14.0, 44.0);
+    final vMargin = (shortSide * 0.085).clamp(16.0, 44.0);
 
     final baseSafeRect = Rect.fromLTRB(
       clampedLeft + hMargin,
@@ -433,7 +433,9 @@ class MapCameraFramingSolver {
       return null;
     }
 
-    final applyOpticalBias = clampedBottom > clampedTop + 20.0;
+    // 仅在净舞台纵向空间充裕时施加温和光学上偏；高抽屉/矮窗保持严格几何居中，严防顶标点贴近状态栏
+    final applyOpticalBias =
+        stageHeight >= 320.0 && clampedBottom > clampedTop + 20.0;
     final baseAttempt = _solveWithinSafeRect(
       scene: scene,
       viewportSize: viewportSize,
