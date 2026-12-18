@@ -6,15 +6,23 @@ import UIKit
 ///
 /// 核心保证：
 /// 1. 持有长生命周期 `AVSpeechSynthesizer` 实例，规避 iOS 16+ 频繁销毁重建引发的语音死锁。
-/// 2. **宿主 VoIP / WebRTC 通话共存护栏**：播报前检查 `AVAudioSession.sharedInstance().category`；
+/// 2. **零主线程阻塞**：全部 `AVAudioSession`、`AVSpeechSynthesisVoice.speechVoices()` 与
+///    `AVSpeechSynthesizer`（`speak` / `stopSpeaking` / `setActive(false)`）均在独立串行后台队列
+///    `audioQueue` 执行，彻底消除 iOS 切页/打断播报时的 UI 主线程卡顿。
+/// 3. **宿主 VoIP / WebRTC 通话共存护栏**：播报前检查 `AVAudioSession.sharedInstance().category`；
 ///    若处于 `.playAndRecord`，严禁篡改为 `.playback`，亦严禁在结束时调用 `setActive(false)` 掐断实时通话与蓝牙路由。
-/// 3. 非通话态下使用 `.playback` + `[.duckOthers, .interruptSpokenAudioAndMixWithOthers]`，
+/// 4. 非通话态下使用 `.playback` + `[.duckOthers, .interruptSpokenAudioAndMixWithOthers]`，
 ///    并在 `didFinish`、`didCancel`、`interruptionNotification` 三出口安全释放会话恢复外部音乐原音量。
 final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDelegate {
     static let channelName = "cn_universal_map/tts"
 
+    private let audioQueue = DispatchQueue(
+        label: "cn.universal.map.tts.audio",
+        qos: .userInitiated
+    )
     private let synthesizer = AVSpeechSynthesizer()
-    private lazy var preferredChineseVoice: AVSpeechSynthesisVoice? = Self.selectBestChineseVoice()
+    private var cachedChineseVoice: AVSpeechSynthesisVoice?
+    private var didResolveChineseVoice = false
     private var interruptionObserver: NSObjectProtocol?
     private var didActivatePlaybackSession = false
     private var activeUtterance: AVSpeechUtterance?
@@ -25,7 +33,7 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(),
-            queue: .main
+            queue: nil
         ) { [weak self] notification in
             self?.handleAudioInterruption(notification)
         }
@@ -35,11 +43,19 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        activeUtterance = nil
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
+        let synth = synthesizer
+        let shouldDeactivate = didActivatePlaybackSession
+        audioQueue.async {
+            if synth.isSpeaking || synth.isPaused {
+                synth.stopSpeaking(at: .immediate)
+            }
+            if shouldDeactivate {
+                let session = AVAudioSession.sharedInstance()
+                if session.category != .playAndRecord {
+                    try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+                }
+            }
         }
-        deactivatePlaybackSessionIfOwned()
     }
 
     static func register(with registrar: FlutterPluginRegistrar) {
@@ -54,31 +70,56 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
         case "tts#isAvailable":
-            result(preferredChineseVoice != nil || AVSpeechSynthesisVoice(language: "zh-CN") != nil)
+            audioQueue.async { [weak self] in
+                guard let self = self else {
+                    DispatchQueue.main.async { result(false) }
+                    return
+                }
+                let available = self.resolveChineseVoiceOnAudioQueue() != nil
+                DispatchQueue.main.async {
+                    result(available)
+                }
+            }
 
         case "tts#speak":
             let args = call.arguments as? [String: Any] ?? [:]
-            result(handleSpeak(args))
+            audioQueue.async { [weak self] in
+                guard let self = self else {
+                    DispatchQueue.main.async { result("failed") }
+                    return
+                }
+                let status = self.handleSpeakOnAudioQueue(args)
+                DispatchQueue.main.async {
+                    result(status)
+                }
+            }
 
         case "tts#stop":
-            activeUtterance = nil
-            if synthesizer.isSpeaking || synthesizer.isPaused {
-                synthesizer.stopSpeaking(at: .immediate)
-            }
-            deactivatePlaybackSessionIfOwned()
+            // 立即返回 Dart，避免切页/关卡片主线程等待 mediaserverd 与 CoreAudio 释放会话
             result(nil)
+            audioQueue.async { [weak self] in
+                self?.handleStopOnAudioQueue()
+            }
 
         default:
             result(FlutterMethodNotImplemented)
         }
     }
 
-    private func handleSpeak(_ args: [String: Any]) -> String {
+    private func resolveChineseVoiceOnAudioQueue() -> AVSpeechSynthesisVoice? {
+        if !didResolveChineseVoice {
+            cachedChineseVoice = Self.selectBestChineseVoice()
+            didResolveChineseVoice = true
+        }
+        return cachedChineseVoice ?? AVSpeechSynthesisVoice(language: "zh-CN")
+    }
+
+    private func handleSpeakOnAudioQueue(_ args: [String: Any]) -> String {
         guard let rawText = args["text"] as? String else { return "failed" }
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "spoken" }
 
-        guard let voice = preferredChineseVoice ?? AVSpeechSynthesisVoice(language: "zh-CN") else {
+        guard let voice = resolveChineseVoiceOnAudioQueue() else {
             return "language_unsupported"
         }
 
@@ -96,7 +137,7 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
             if !speakDuringCall {
                 return "skipped_in_call"
             }
-        } else {
+        } else if !didActivatePlaybackSession || session.category != .playback {
             do {
                 try session.setCategory(
                     .playback,
@@ -125,28 +166,36 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         return "spoken"
     }
 
+    private func handleStopOnAudioQueue() {
+        activeUtterance = nil
+        if synthesizer.isSpeaking || synthesizer.isPaused {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        deactivatePlaybackSessionIfOwnedOnAudioQueue()
+    }
+
     // MARK: - AVSpeechSynthesizerDelegate（出口 1 & 2）
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        DispatchQueue.main.async { [weak self] in
+        audioQueue.async { [weak self] in
             guard let self = self else { return }
             if utterance === self.activeUtterance {
                 self.activeUtterance = nil
-                self.deactivatePlaybackSessionIfOwned()
+                self.deactivatePlaybackSessionIfOwnedOnAudioQueue()
             } else if self.activeUtterance == nil && !self.synthesizer.isSpeaking {
-                self.deactivatePlaybackSessionIfOwned()
+                self.deactivatePlaybackSessionIfOwnedOnAudioQueue()
             }
         }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        DispatchQueue.main.async { [weak self] in
+        audioQueue.async { [weak self] in
             guard let self = self else { return }
             if utterance === self.activeUtterance {
                 self.activeUtterance = nil
-                self.deactivatePlaybackSessionIfOwned()
+                self.deactivatePlaybackSessionIfOwnedOnAudioQueue()
             } else if self.activeUtterance == nil && !self.synthesizer.isSpeaking {
-                self.deactivatePlaybackSessionIfOwned()
+                self.deactivatePlaybackSessionIfOwnedOnAudioQueue()
             }
         }
     }
@@ -160,15 +209,13 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
             return
         }
         if type == .began {
-            activeUtterance = nil
-            if synthesizer.isSpeaking {
-                synthesizer.stopSpeaking(at: .immediate)
+            audioQueue.async { [weak self] in
+                self?.handleStopOnAudioQueue()
             }
-            deactivatePlaybackSessionIfOwned()
         }
     }
 
-    private func deactivatePlaybackSessionIfOwned() {
+    private func deactivatePlaybackSessionIfOwnedOnAudioQueue() {
         guard didActivatePlaybackSession else { return }
         didActivatePlaybackSession = false
         let session = AVAudioSession.sharedInstance()
