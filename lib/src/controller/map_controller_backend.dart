@@ -58,13 +58,4 @@ abstract class NavigationControllerBackend extends MapControllerBackend {
   void bindUserCameraTakeoverCallback(
     void Function(int releasedFollowToken)? callback,
   );
-
-  /// 使用原生地图引擎执行单点实时算路（如 iOS `MKDirections`，WGS-84 出入参）。
-  ///
-  /// 不支持的平台或模式返回 `null`，由业务层透明回退后端算路。
-  Future<Map<String, dynamic>?> calculateNativeDirections({
-    required LatLng origin,
-    required LatLng destination,
-    String mode = 'driving',
-  }) async => null;
 }

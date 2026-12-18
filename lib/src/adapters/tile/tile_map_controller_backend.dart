@@ -77,13 +77,6 @@ class _TileMapControllerBackend implements NavigationControllerBackend {
     );
   }
 
-  @override
-  Future<Map<String, dynamic>?> calculateNativeDirections({
-    required LatLng origin,
-    required LatLng destination,
-    String mode = 'driving',
-  }) async => null;
-
   ll.LatLng _toDisplay(LatLng wgs84) {
     final c = CoordTransform.wgs84ToTile(wgs84, coordSystemGetter());
     return ll.LatLng(c.latitude, c.longitude);

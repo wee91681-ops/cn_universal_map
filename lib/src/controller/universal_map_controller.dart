@@ -584,27 +584,6 @@ class UniversalMapController implements NavMapRenderer {
     return completer.future;
   }
 
-  /// 使用底层原生引擎执行单点实时算路（iOS `MKDirections`，WGS-84 出入参）。
-  ///
-  /// 非 iOS 平台、未就绪或不支持的出行方式（如骑行）返回 `null`，调用方透明回退后端算路。
-  Future<Map<String, dynamic>?> calculateNativeDirections({
-    required LatLng origin,
-    required LatLng destination,
-    String mode = 'driving',
-  }) async {
-    if (_isDisposed) return null;
-    final backend = _backend;
-    if (backend is NavigationControllerBackend &&
-        backend.capabilities.supportsNativeDirections) {
-      return backend.calculateNativeDirections(
-        origin: origin,
-        destination: destination,
-        mode: mode,
-      );
-    }
-    return null;
-  }
-
   /// 释放控制器及关联后端。
   void dispose() {
     if (_isDisposed) return;

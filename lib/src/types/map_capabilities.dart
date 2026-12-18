@@ -84,7 +84,6 @@ class MapCapabilities {
   final bool supportsNativeUserLocationHeading;
   final bool supports3DPitch;
   final bool supportsNavigationPuck;
-  final bool supportsNativeDirections;
 
   /// 当前底层地图引擎底部原生版权/法律信息水印保护带高度（逻辑 pt/dp）。
   ///
@@ -101,7 +100,6 @@ class MapCapabilities {
     required this.supportsNativeUserLocationHeading,
     this.supports3DPitch = false,
     this.supportsNavigationPuck = true,
-    this.supportsNativeDirections = false,
     this.attributionBandHeight = 0.0,
   });
 
@@ -115,7 +113,6 @@ class MapCapabilities {
     supportsNativeUserLocationHeading: true,
     supports3DPitch: true,
     supportsNavigationPuck: true,
-    supportsNativeDirections: true,
     attributionBandHeight: 34.0,
   );
 
@@ -247,7 +244,6 @@ class MapCapabilities {
             supportsNativeUserLocationHeading &&
         other.supports3DPitch == supports3DPitch &&
         other.supportsNavigationPuck == supportsNavigationPuck &&
-        other.supportsNativeDirections == supportsNativeDirections &&
         other.attributionBandHeight == attributionBandHeight;
   }
 
@@ -261,11 +257,10 @@ class MapCapabilities {
         supportsNativeUserLocationHeading,
         supports3DPitch,
         supportsNavigationPuck,
-        supportsNativeDirections,
         attributionBandHeight,
       );
 
   @override
   String toString() =>
-      'MapCapabilities(engine=$engineName, traffic=$supportsTraffic, satellite=$supportsSatellite, heading=$supportsNativeUserLocationHeading, pitch3D=$supports3DPitch, navPuck=$supportsNavigationPuck, nativeDirections=$supportsNativeDirections, attributionBand=$attributionBandHeight)';
+      'MapCapabilities(engine=$engineName, traffic=$supportsTraffic, satellite=$supportsSatellite, heading=$supportsNativeUserLocationHeading, pitch3D=$supports3DPitch, navPuck=$supportsNavigationPuck, attributionBand=$attributionBandHeight)';
 }
