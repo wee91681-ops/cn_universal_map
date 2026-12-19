@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import '../types/map_types.dart';
 import 'nav_deviation_detector.dart';
 import 'nav_geometry.dart';
@@ -617,7 +619,10 @@ class NavEngine {
           spokenKeys.add('$legIndex:$shortFollowUpIdx:action');
         } else if (targetStep.voiceInstruction != null &&
             targetStep.voiceInstruction!.trim().isNotEmpty) {
-          text = targetStep.voiceInstruction!.trim();
+          text = sanitizeActionVoiceInstruction(
+            targetStep.voiceInstruction!,
+            targetStep,
+          );
         } else {
           text = _buildActionClause(targetStep);
         }
@@ -650,6 +655,37 @@ class NavEngine {
     }
 
     return (stepIndex: maneuverIdx, remainingStepMeters: remStepM);
+  }
+
+  static final RegExp _leadingStaticDistanceRegex = RegExp(
+    r'^(?:(?:沿[^\s，,。]{1,20}?)?(?:向[东南西北前]?(?:偏[东南西北])?)?(?:直行|行驶|步行|骑行)?|前方)(?:约)?\d+(?:\.\d+)?\s*(?:公里|千米|米|km|m)(?:后|处)?[，,\s]*',
+    caseSensitive: false,
+  );
+
+  static final RegExp _alreadyPrefixedActionRegex = RegExp(
+    r'^(?:前方|请|立即|马上|到达|进入|沿)',
+  );
+
+  /// 清洗 `action` 动令档（临近路口 ~40m）中后端文案自带的整段静态距离前缀，
+  /// 避免在距弯道 40 米时误播“沿XX路行驶150米后右转”等过时距离。
+  @visibleForTesting
+  static String sanitizeActionVoiceInstruction(String raw, NavStep step) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return _buildActionClause(step);
+    }
+    final match = _leadingStaticDistanceRegex.firstMatch(trimmed);
+    if (match == null) {
+      return trimmed;
+    }
+    final stripped = trimmed.substring(match.end).trim();
+    if (stripped.length < 2) {
+      return _buildActionClause(step);
+    }
+    if (_alreadyPrefixedActionRegex.hasMatch(stripped)) {
+      return stripped;
+    }
+    return '前方$stripped';
   }
 
   static String _buildActionClause(NavStep step) {

@@ -98,6 +98,7 @@ class NavSessionController
   Color passedRouteColor;
   double followZoom;
   double followTilt;
+  bool enableDynamicZoom;
   double lookAheadScreenRatio;
   double topObstructionPx;
   double bottomObstructionPx;
@@ -114,6 +115,7 @@ class NavSessionController
   int _rerouteRequestSeq = 0;
   DateTime? _lastRerouteAttemptTimestamp;
   NavLocation? _latestLocation;
+  double? _smoothedFollowZoom;
   bool _isDisposed = false;
   bool _isSessionActive = false;
 
@@ -131,6 +133,7 @@ class NavSessionController
     this.passedRouteColor = const Color(0xFFB8C0CC),
     this.followZoom = 17.0,
     this.followTilt = 50.0,
+    this.enableDynamicZoom = true,
     this.lookAheadScreenRatio = 0.20,
     this.topObstructionPx = 0.0,
     this.bottomObstructionPx = 0.0,
@@ -580,6 +583,73 @@ class NavSessionController
     );
   }
 
+  /// 根据车速与距下一路口距离计算自适应跟车目标缩放级别。
+  ///
+  /// - 低速城区（`<= 8 m/s` ≈ 29 km/h）保持基准 `baseZoom`；
+  /// - 中高速巡航（`8 ~ 22 m/s`）线性拉远最多 `-1.2` 级，`> 22 m/s` 封顶 `-1.4` 级，拓宽前方匝道视野；
+  /// - 临近真实转向路口（`< 90m` 且车速 `< 16 m/s`）平滑拉近最多 `+0.6` 级，提升出口辨识度。
+  @visibleForTesting
+  static double computeTargetFollowZoom({
+    required double baseZoom,
+    required double speedMps,
+    required double remainingStepMeters,
+    required bool isTurningManeuver,
+  }) {
+    final safeSpeed = speedMps.isFinite && speedMps > 0.0 ? speedMps : 0.0;
+    double speedOffset = 0.0;
+    if (safeSpeed > 22.0) {
+      speedOffset = -1.4;
+    } else if (safeSpeed > 8.0) {
+      final ratio = ((safeSpeed - 8.0) / 14.0).clamp(0.0, 1.0);
+      speedOffset = -1.2 * ratio;
+    }
+
+    double turnBoost = 0.0;
+    if (isTurningManeuver &&
+        safeSpeed < 16.0 &&
+        remainingStepMeters.isFinite &&
+        remainingStepMeters >= 0.0 &&
+        remainingStepMeters <= 90.0) {
+      turnBoost = 0.6 * (1.0 - (remainingStepMeters / 90.0).clamp(0.0, 1.0));
+    }
+
+    return (baseZoom + speedOffset + turnBoost).clamp(14.5, 18.2);
+  }
+
+  double _resolveFollowZoom(NavState nav, {required bool immediate}) {
+    if (!enableDynamicZoom) {
+      _smoothedFollowZoom = followZoom;
+      return followZoom;
+    }
+    final step = nav.currentStep;
+    final maneuver = step?.maneuverType;
+    final isTurningManeuver = maneuver != null &&
+        maneuver != NavManeuverType.straight &&
+        maneuver != NavManeuverType.depart &&
+        maneuver != NavManeuverType.arrive &&
+        maneuver != NavManeuverType.arriveWaypoint;
+
+    final targetZoom = computeTargetFollowZoom(
+      baseZoom: followZoom,
+      speedMps: _latestLocation?.speedMps ?? 0.0,
+      remainingStepMeters: nav.remainingStepDistanceMeters,
+      isTurningManeuver: isTurningManeuver,
+    );
+
+    final prev = _smoothedFollowZoom;
+    if (prev == null || immediate) {
+      _smoothedFollowZoom = targetZoom;
+      return targetZoom;
+    }
+    final delta = targetZoom - prev;
+    if (delta.abs() < 0.04) {
+      return prev;
+    }
+    final next = prev + delta * 0.25;
+    _smoothedFollowZoom = next;
+    return next;
+  }
+
   void _dispatchRenderFrame({required bool immediate}) {
     if (_isDisposed || !_isSessionActive) return;
     final session = _stateNotifier.value;
@@ -588,6 +658,9 @@ class NavSessionController
 
     final isOnRoute = nav.status == NavStatus.onRoute ||
         nav.status == NavStatus.arrived;
+    final resolvedZoom = session.isFollowingCamera
+        ? _resolveFollowZoom(nav, immediate: immediate)
+        : followZoom;
 
     final frame = NavigationFrameUpdate(
       frameSeq: renderer.nextNavigationFrameSeq(),
@@ -595,7 +668,7 @@ class NavSessionController
       camera: session.isFollowingCamera
           ? NavigationCameraTarget(
               target: nav.snappedPosition,
-              zoom: followZoom,
+              zoom: resolvedZoom,
               bearing: nav.effectiveHeading,
               tilt: followTilt,
               lookAheadScreenRatio: lookAheadScreenRatio,

@@ -292,4 +292,98 @@ void main() {
       expect(smoothed, closeTo(58.5, 0.01));
     });
   });
+
+  group('P2 速度/路口动态缩放与 action 静态距离清洗', () {
+    test('computeTargetFollowZoom 城区稳态、高速拉远视野、临近转弯适度放大', () {
+      expect(
+        NavSessionController.computeTargetFollowZoom(
+          baseZoom: 17.0,
+          speedMps: 5.0,
+          remainingStepMeters: 200.0,
+          isTurningManeuver: false,
+        ),
+        closeTo(17.0, 0.001),
+      );
+
+      // 80km/h (22 m/s) 拉远 1.2 级 -> 15.8
+      expect(
+        NavSessionController.computeTargetFollowZoom(
+          baseZoom: 17.0,
+          speedMps: 22.0,
+          remainingStepMeters: 500.0,
+          isTurningManeuver: true,
+        ),
+        closeTo(15.8, 0.001),
+      );
+
+      // >80km/h (28 m/s) 封顶拉远 1.4 级 -> 15.6
+      expect(
+        NavSessionController.computeTargetFollowZoom(
+          baseZoom: 17.0,
+          speedMps: 28.0,
+          remainingStepMeters: 500.0,
+          isTurningManeuver: false,
+        ),
+        closeTo(15.6, 0.001),
+      );
+
+      // 临近真实转弯 30m 且车速 5 m/s：拉近 +0.4 级 -> 17.4
+      expect(
+        NavSessionController.computeTargetFollowZoom(
+          baseZoom: 17.0,
+          speedMps: 5.0,
+          remainingStepMeters: 30.0,
+          isTurningManeuver: true,
+        ),
+        closeTo(17.4, 0.001),
+      );
+    });
+
+    test('sanitizeActionVoiceInstruction 清洗过时静态距离前缀且保留无距离自定义提示', () {
+      const rightStep = NavStep(
+        startPointIndex: 1,
+        endPointIndex: 2,
+        maneuverType: NavManeuverType.right,
+        roadName: '金雁路',
+        distanceMeters: 300,
+        durationSeconds: 30,
+      );
+
+      expect(
+        NavEngine.sanitizeActionVoiceInstruction(
+          '沿汉州大道行驶150米后右转进入金雁路',
+          rightStep,
+        ),
+        '前方右转进入金雁路',
+      );
+      expect(
+        NavEngine.sanitizeActionVoiceInstruction(
+          '前方200米左转进入德阳大道',
+          rightStep,
+        ),
+        '前方左转进入德阳大道',
+      );
+      expect(
+        NavEngine.sanitizeActionVoiceInstruction(
+          '行驶1.2公里后靠右行驶',
+          rightStep,
+        ),
+        '前方靠右行驶',
+      );
+      expect(
+        NavEngine.sanitizeActionVoiceInstruction(
+          '前方右转进入金雁路，注意右侧非机动车',
+          rightStep,
+        ),
+        '前方右转进入金雁路，注意右侧非机动车',
+      );
+      expect(
+        NavEngine.sanitizeActionVoiceInstruction(
+          '直行300米',
+          rightStep,
+        ),
+        '前方右转进入金雁路',
+      );
+    });
+  });
 }
