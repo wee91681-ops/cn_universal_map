@@ -84,6 +84,24 @@ enum OffRouteReason {
   wrongDirection,
 }
 
+/// 语音播报优先级（工业级 4 级仲裁模型：数值越大优先级越高）。
+enum NavVoicePriority {
+  /// P3：开场安全提醒、常规系统确认（最低优先，绝不打断导航引导）
+  intro(0),
+
+  /// P2：远距预告（preWarning，200m+），排队不打断，超时自动淘汰
+  guidance(1),
+
+  /// P1：临近实操动令（action，<= max(40m, speed*5s)），可打断 P3/P2
+  action(2),
+
+  /// P0：偏航重算、途经点/终点到达（最高优先，立即打断一切并清空过期队列）
+  critical(3);
+
+  final int rank;
+  const NavVoicePriority(this.rank);
+}
+
 /// 语音播报里程碑档位。
 enum NavVoiceMilestone {
   preWarning,
@@ -101,6 +119,7 @@ class NavVoiceEvent {
   final int stepIndex;
   final NavVoiceMilestone milestone;
   final bool isUrgent;
+  final NavVoicePriority? priority;
 
   const NavVoiceEvent({
     required this.text,
@@ -108,7 +127,23 @@ class NavVoiceEvent {
     required this.stepIndex,
     required this.milestone,
     this.isUrgent = false,
+    this.priority,
   });
+
+  /// 有效播报优先级：优先使用显式 [priority]，否则按 [milestone] 确定性映射。
+  NavVoicePriority get effectivePriority {
+    if (priority != null) return priority!;
+    switch (milestone) {
+      case NavVoiceMilestone.offRoute:
+      case NavVoiceMilestone.waypointArrived:
+      case NavVoiceMilestone.destinationArrived:
+        return NavVoicePriority.critical;
+      case NavVoiceMilestone.action:
+        return NavVoicePriority.action;
+      case NavVoiceMilestone.preWarning:
+        return NavVoicePriority.guidance;
+    }
+  }
 }
 
 /// 相邻必经点（起点→途经点1、途经点1→终点）之间的独立履约分段。

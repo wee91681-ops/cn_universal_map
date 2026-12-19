@@ -21,13 +21,17 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         qos: .userInitiated
     )
     private let synthesizer = AVSpeechSynthesizer()
+    private let channel: FlutterMethodChannel?
     private var cachedChineseVoice: AVSpeechSynthesisVoice?
     private var didResolveChineseVoice = false
     private var interruptionObserver: NSObjectProtocol?
     private var didActivatePlaybackSession = false
     private var activeUtterance: AVSpeechUtterance?
+    private var utteranceIdMap: [ObjectIdentifier: String] = [:]
+    private var pendingDeactivateWorkItem: DispatchWorkItem?
 
-    override init() {
+    init(channel: FlutterMethodChannel? = nil) {
+        self.channel = channel
         super.init()
         synthesizer.delegate = self
         interruptionObserver = NotificationCenter.default.addObserver(
@@ -63,7 +67,7 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
             name: channelName,
             binaryMessenger: registrar.messenger()
         )
-        let instance = AppleNavTtsHandler()
+        let instance = AppleNavTtsHandler(channel: channel)
         registrar.addMethodCallDelegate(instance, channel: channel)
     }
 
@@ -125,8 +129,13 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
 
         let interrupt = (args["interrupt"] as? Bool) ?? false
         let speakDuringCall = (args["speakDuringCall"] as? Bool) ?? false
+        let utteranceId = args["utteranceId"] as? String
         let rateRatio = Float((args["speechRate"] as? NSNumber)?.doubleValue ?? 0.52)
         let volume = Float((args["volume"] as? NSNumber)?.doubleValue ?? 1.0)
+
+        // 新播报到达时立即取消音频会话延迟释放，避免连播衔接期背景音乐忽大忽小
+        pendingDeactivateWorkItem?.cancel()
+        pendingDeactivateWorkItem = nil
 
         let session = AVAudioSession.sharedInstance()
         let isVoipCallActive = session.category == .playAndRecord
@@ -159,6 +168,9 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
 
         // 先登记当前活跃 utterance，避免异步 didCancel 回调误释放新播报的音频会话
         activeUtterance = utterance
+        if let id = utteranceId, !id.isEmpty {
+            utteranceIdMap[ObjectIdentifier(utterance)] = id
+        }
         if interrupt, synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -167,7 +179,10 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
     }
 
     private func handleStopOnAudioQueue() {
+        pendingDeactivateWorkItem?.cancel()
+        pendingDeactivateWorkItem = nil
         activeUtterance = nil
+        utteranceIdMap.removeAll()
         if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -179,11 +194,12 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.emitUtteranceEventIfTrackedOnAudioQueue(utterance, type: "done")
             if utterance === self.activeUtterance {
                 self.activeUtterance = nil
-                self.deactivatePlaybackSessionIfOwnedOnAudioQueue()
+                self.scheduleDeferredDeactivateOnAudioQueue()
             } else if self.activeUtterance == nil && !self.synthesizer.isSpeaking {
-                self.deactivatePlaybackSessionIfOwnedOnAudioQueue()
+                self.scheduleDeferredDeactivateOnAudioQueue()
             }
         }
     }
@@ -191,13 +207,39 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.emitUtteranceEventIfTrackedOnAudioQueue(utterance, type: "cancelled")
             if utterance === self.activeUtterance {
                 self.activeUtterance = nil
-                self.deactivatePlaybackSessionIfOwnedOnAudioQueue()
+                self.scheduleDeferredDeactivateOnAudioQueue()
             } else if self.activeUtterance == nil && !self.synthesizer.isSpeaking {
+                self.scheduleDeferredDeactivateOnAudioQueue()
+            }
+        }
+    }
+
+    private func emitUtteranceEventIfTrackedOnAudioQueue(_ utterance: AVSpeechUtterance, type: String) {
+        let key = ObjectIdentifier(utterance)
+        guard let id = utteranceIdMap.removeValue(forKey: key), !id.isEmpty else { return }
+        guard let ch = channel else { return }
+        DispatchQueue.main.async {
+            ch.invokeMethod("tts#onEvent", arguments: [
+                "utteranceId": id,
+                "type": type,
+            ])
+        }
+    }
+
+    private func scheduleDeferredDeactivateOnAudioQueue() {
+        pendingDeactivateWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingDeactivateWorkItem = nil
+            if self.activeUtterance == nil && !self.synthesizer.isSpeaking {
                 self.deactivatePlaybackSessionIfOwnedOnAudioQueue()
             }
         }
+        pendingDeactivateWorkItem = work
+        audioQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
     // MARK: - 音频中断监听（出口 3）

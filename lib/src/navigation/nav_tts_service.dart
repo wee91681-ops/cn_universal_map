@@ -1,6 +1,28 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'nav_models.dart';
+
+/// 原生 TTS 单句播报生命周期事件类型。
+enum NavTtsUtteranceEventType {
+  done,
+  cancelled,
+  error,
+}
+
+/// 原生 TTS 回推的单句终结事件（用于上层语音队列精确推进与焦点防抖）。
+@immutable
+class NavTtsUtteranceEvent {
+  final String utteranceId;
+  final NavTtsUtteranceEventType type;
+
+  const NavTtsUtteranceEvent({
+    required this.utteranceId,
+    required this.type,
+  });
+}
 
 /// 原生导航 TTS 播报执行结果。
 enum NavTtsSpeakResult {
@@ -27,10 +49,54 @@ enum NavTtsSpeakResult {
 class NavTtsService {
   static const String defaultChannelName = 'cn_universal_map/tts';
 
+  static final Map<String, StreamController<NavTtsUtteranceEvent>>
+      _eventControllers = <String, StreamController<NavTtsUtteranceEvent>>{};
+  static final Set<String> _registeredChannels = <String>{};
+
   final MethodChannel _channel;
 
   NavTtsService({MethodChannel? channel})
       : _channel = channel ?? const MethodChannel(defaultChannelName);
+
+  /// 订阅原生 TTS 回推的单句终结事件流（同通道名多实例安全共享广播流，互不覆盖）。
+  Stream<NavTtsUtteranceEvent> get utteranceEvents {
+    final name = _channel.name;
+    final controller = _eventControllers.putIfAbsent(
+      name,
+      () => StreamController<NavTtsUtteranceEvent>.broadcast(),
+    );
+    if (_registeredChannels.add(name)) {
+      _channel.setMethodCallHandler((MethodCall call) async {
+        if (call.method == 'tts#onEvent') {
+          final args = call.arguments;
+          if (args is Map) {
+            final id = (args['utteranceId'] ?? '').toString();
+            final rawType = (args['type'] ?? '').toString();
+            if (id.isNotEmpty) {
+              final type = switch (rawType) {
+                'done' => NavTtsUtteranceEventType.done,
+                'cancelled' => NavTtsUtteranceEventType.cancelled,
+                _ => NavTtsUtteranceEventType.error,
+              };
+              if (!controller.isClosed) {
+                controller.add(NavTtsUtteranceEvent(utteranceId: id, type: type));
+              }
+            }
+          }
+        }
+      });
+    }
+    return controller.stream;
+  }
+
+  /// 仅用于单元测试向指定通道广播模拟原生播报完成事件。
+  @visibleForTesting
+  void emitUtteranceEventForTesting(NavTtsUtteranceEvent event) {
+    final controller = _eventControllers[_channel.name];
+    if (controller != null && !controller.isClosed) {
+      controller.add(event);
+    }
+  }
 
   /// 检查当前设备原生导航 TTS（含中文语音支持）是否可用。
   Future<bool> isAvailable() async {
@@ -51,6 +117,7 @@ class NavTtsService {
     double speechRate = 0.52,
     double volume = 1.0,
     bool speakDuringCall = false,
+    String? utteranceId,
   }) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return NavTtsSpeakResult.spoken;
@@ -64,6 +131,8 @@ class NavTtsService {
           'speechRate': speechRate.clamp(0.1, 1.0),
           'volume': volume.clamp(0.0, 1.0),
           'speakDuringCall': speakDuringCall,
+          if (utteranceId != null && utteranceId.isNotEmpty)
+            'utteranceId': utteranceId,
         },
       );
       return _parseSpeakStatus(raw as String?);
@@ -80,6 +149,7 @@ class NavTtsService {
     double speechRate = 0.52,
     double volume = 1.0,
     bool speakDuringCall = false,
+    String? utteranceId,
   }) async {
     await speak(
       event.text,
@@ -87,6 +157,7 @@ class NavTtsService {
       speechRate: speechRate,
       volume: volume,
       speakDuringCall: speakDuringCall,
+      utteranceId: utteranceId,
     );
   }
 

@@ -28,6 +28,7 @@ export 'src/navigation/nav_models.dart'
         NavStepResult,
         NavVoiceEvent,
         NavVoiceMilestone,
+        NavVoicePriority,
         OffRouteReason;
 export 'src/navigation/nav_route_adapter.dart'
     show
@@ -37,7 +38,16 @@ export 'src/navigation/nav_route_adapter.dart'
 export 'src/navigation/nav_session_controller.dart'
     show NavSessionController, NavSessionState, NavVoiceConsumer;
 export 'src/navigation/nav_tts_service.dart'
-    show NavTtsService, NavTtsSpeakResult;
+    show
+        NavTtsService,
+        NavTtsSpeakResult,
+        NavTtsUtteranceEvent,
+        NavTtsUtteranceEventType;
+export 'src/navigation/nav_voice_controller.dart'
+    show
+        NavDepartureVoicePolicy,
+        NavVoiceController,
+        NavVoiceRequest;
 export 'src/types/navigation_render_types.dart'
     show
         NavMapRenderer,

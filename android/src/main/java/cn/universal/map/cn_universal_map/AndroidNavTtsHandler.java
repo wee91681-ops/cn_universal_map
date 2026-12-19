@@ -43,6 +43,8 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     static final String CHANNEL_NAME = "cn_universal_map/tts";
     private static final long WATCHDOG_TIMEOUT_MS = 15_000L;
     private static final long INIT_TIMEOUT_MS = 10_000L;
+    private static final long FOCUS_RELEASE_DEBOUNCE_MS = 300L;
+    private static final int MAX_COLD_START_QUEUE = 2;
 
     private enum InitState {
         UNINITIALIZED,
@@ -58,18 +60,22 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
         final double speechRate;
         final double volume;
         final boolean speakDuringCall;
+        @Nullable
+        final String utteranceId;
 
         PendingUtterance(
                 String text,
                 boolean interrupt,
                 double speechRate,
                 double volume,
-                boolean speakDuringCall) {
+                boolean speakDuringCall,
+                @Nullable String utteranceId) {
             this.text = text;
             this.interrupt = interrupt;
             this.speechRate = speechRate;
             this.volume = volume;
             this.speakDuringCall = speakDuringCall;
+            this.utteranceId = utteranceId;
         }
     }
 
@@ -84,10 +90,14 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     @Nullable
     private TextToSpeech tts;
     private InitState initState = InitState.UNINITIALIZED;
-    @Nullable
-    private PendingUtterance pendingUtterance;
+    private final List<PendingUtterance> coldStartQueue = new ArrayList<>();
     private final List<Runnable> pendingInitCallbacks = new ArrayList<>();
     private final Set<String> pendingUtteranceIds = new HashSet<>();
+    private final Runnable deferredFocusAbandonRunnable = () -> {
+        if (!isDisposed && pendingUtteranceIds.isEmpty()) {
+            abandonAudioFocusIfHeld();
+        }
+    };
     private boolean holdsAudioFocus = false;
     @Nullable
     private AudioFocusRequest audioFocusRequestOreo;
@@ -156,7 +166,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
                 result.success(null);
                 ttsHandler.post(() -> {
                     if (isDisposed) return;
-                    pendingUtterance = null;
+                    coldStartQueue.clear();
                     stopSpeakingAndReleaseFocus();
                 });
                 break;
@@ -196,6 +206,12 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
 
         boolean interrupt = Boolean.TRUE.equals(args.get("interrupt"));
         boolean speakDuringCall = Boolean.TRUE.equals(args.get("speakDuringCall"));
+        String customUtteranceId = args.get("utteranceId") instanceof String
+                ? ((String) args.get("utteranceId")).trim()
+                : null;
+        if (customUtteranceId != null && customUtteranceId.isEmpty()) {
+            customUtteranceId = null;
+        }
         double rate = args.get("speechRate") instanceof Number
                 ? ((Number) args.get("speechRate")).doubleValue()
                 : 0.52;
@@ -208,8 +224,16 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
         }
 
         if (initState == InitState.UNINITIALIZED || initState == InitState.INITIALIZING) {
-            if (pendingUtterance == null || !pendingUtterance.interrupt || interrupt) {
-                pendingUtterance = new PendingUtterance(text, interrupt, rate, volume, speakDuringCall);
+            PendingUtterance incoming = new PendingUtterance(
+                    text, interrupt, rate, volume, speakDuringCall, customUtteranceId);
+            if (interrupt) {
+                coldStartQueue.clear();
+                coldStartQueue.add(incoming);
+            } else {
+                if (coldStartQueue.size() >= MAX_COLD_START_QUEUE) {
+                    coldStartQueue.remove(coldStartQueue.size() - 1);
+                }
+                coldStartQueue.add(incoming);
             }
             ensureTtsInitializing(null);
             return "queued";
@@ -221,7 +245,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
             return "unavailable";
         }
 
-        return speakNow(text, interrupt, rate, volume, speakDuringCall);
+        return speakNow(text, interrupt, rate, volume, speakDuringCall, customUtteranceId);
     }
 
     private void ensureTtsInitializing(@Nullable Runnable onCompleteCallback) {
@@ -246,7 +270,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
                 }
                 if (status != TextToSpeech.SUCCESS) {
                     initState = InitState.FAILED;
-                    pendingUtterance = null;
+                    failAndClearColdStartQueue();
                     flushInitCallbacks();
                     return;
                 }
@@ -259,30 +283,49 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
                 if (langRes == TextToSpeech.LANG_MISSING_DATA
                         || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
                     initState = InitState.LANGUAGE_UNSUPPORTED;
-                    pendingUtterance = null;
+                    failAndClearColdStartQueue();
                     flushInitCallbacks();
                     return;
                 }
 
                 attachProgressListener(tts);
                 initState = InitState.READY;
-                PendingUtterance buffered = pendingUtterance;
-                pendingUtterance = null;
-                if (buffered != null) {
+                List<PendingUtterance> bufferedList = new ArrayList<>(coldStartQueue);
+                coldStartQueue.clear();
+                for (int i = 0; i < bufferedList.size(); i++) {
+                    PendingUtterance buffered = bufferedList.get(i);
                     speakNow(
                             buffered.text,
-                            buffered.interrupt,
+                            i == 0 && buffered.interrupt,
                             buffered.speechRate,
                             buffered.volume,
-                            buffered.speakDuringCall);
+                            buffered.speakDuringCall,
+                            buffered.utteranceId);
                 }
                 flushInitCallbacks();
             }));
         } catch (Throwable t) {
             ttsHandler.removeCallbacks(initTimeoutRunnable);
             initState = InitState.FAILED;
-            pendingUtterance = null;
+            failAndClearColdStartQueue();
             flushInitCallbacks();
+        }
+    }
+
+    private void failAndClearColdStartQueue() {
+        List<PendingUtterance> dropped = new ArrayList<>(coldStartQueue);
+        coldStartQueue.clear();
+        for (PendingUtterance item : dropped) {
+            if (item.utteranceId != null && !item.utteranceId.isEmpty()) {
+                final Map<String, Object> payload = new java.util.HashMap<>();
+                payload.put("utteranceId", item.utteranceId);
+                payload.put("type", "error");
+                mainHandler.post(() -> {
+                    if (!isDisposed) {
+                        channel.invokeMethod("tts#onEvent", payload);
+                    }
+                });
+            }
         }
     }
 
@@ -315,36 +358,45 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
 
             @Override
             public void onDone(String utteranceId) {
-                onUtteranceTerminated(utteranceId);
+                onUtteranceTerminated(utteranceId, "done");
             }
 
             @Override
             @SuppressWarnings("deprecation")
             public void onError(String utteranceId) {
-                onUtteranceTerminated(utteranceId);
+                onUtteranceTerminated(utteranceId, "error");
             }
 
             @Override
             public void onError(String utteranceId, int errorCode) {
-                onUtteranceTerminated(utteranceId);
+                onUtteranceTerminated(utteranceId, "error");
             }
 
             @Override
             public void onStop(String utteranceId, boolean interrupted) {
-                onUtteranceTerminated(utteranceId);
+                onUtteranceTerminated(utteranceId, "cancelled");
             }
         });
     }
 
-    private void onUtteranceTerminated(@Nullable String utteranceId) {
+    private void onUtteranceTerminated(@Nullable String utteranceId, @NonNull String eventType) {
         ttsHandler.post(() -> {
             if (isDisposed) return;
             if (utteranceId != null) {
                 pendingUtteranceIds.remove(utteranceId);
+                final Map<String, Object> payload = new java.util.HashMap<>();
+                payload.put("utteranceId", utteranceId);
+                payload.put("type", eventType);
+                mainHandler.post(() -> {
+                    if (!isDisposed) {
+                        channel.invokeMethod("tts#onEvent", payload);
+                    }
+                });
             }
             if (pendingUtteranceIds.isEmpty()) {
                 ttsHandler.removeCallbacks(focusWatchdogRunnable);
-                abandonAudioFocusIfHeld();
+                ttsHandler.removeCallbacks(deferredFocusAbandonRunnable);
+                ttsHandler.postDelayed(deferredFocusAbandonRunnable, FOCUS_RELEASE_DEBOUNCE_MS);
             }
         });
     }
@@ -355,7 +407,8 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
             boolean interrupt,
             double normalizedRate,
             double volume,
-            boolean speakDuringCall) {
+            boolean speakDuringCall,
+            @Nullable String customUtteranceId) {
         TextToSpeech engine = tts;
         if (engine == null) {
             return "unavailable";
@@ -365,6 +418,8 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
             return "skipped_in_call";
         }
 
+        ttsHandler.removeCallbacks(deferredFocusAbandonRunnable);
+
         // 通话态下混音轻播不抢占通话音频焦点；常规态下申请 MAY_DUCK 压低背景音乐
         if (!inCall) {
             requestTransientMayDuckFocus();
@@ -372,7 +427,9 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
 
         float androidRate = Math.max(0.5f, Math.min(2.0f, (float) (normalizedRate * 2.0)));
         float clampedVol = Math.max(0.0f, Math.min(1.0f, (float) volume));
-        String utteranceId = "cn_nav_utt_" + utteranceCounter.incrementAndGet();
+        String utteranceId = (customUtteranceId != null && !customUtteranceId.isEmpty())
+                ? customUtteranceId
+                : ("cn_nav_utt_" + utteranceCounter.incrementAndGet());
         if (interrupt) {
             pendingUtteranceIds.clear();
         }
@@ -456,6 +513,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     private void stopSpeakingAndReleaseFocus() {
         pendingUtteranceIds.clear();
         ttsHandler.removeCallbacks(focusWatchdogRunnable);
+        ttsHandler.removeCallbacks(deferredFocusAbandonRunnable);
         if (tts != null) {
             try {
                 tts.stop();
@@ -470,7 +528,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
         ttsHandler.post(() -> {
             if (isDisposed) return;
             isDisposed = true;
-            pendingUtterance = null;
+            coldStartQueue.clear();
             pendingInitCallbacks.clear();
             pendingUtteranceIds.clear();
             ttsHandler.removeCallbacksAndMessages(null);

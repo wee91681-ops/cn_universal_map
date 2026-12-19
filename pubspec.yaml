@@ -1,6 +1,6 @@
 name: cn_universal_map
 description: "Cross-platform China unified map Flutter plugin (iOS native MapKit 120Hz vector + Android multi-source cached tiles, unified WGS-84 contract, SwiftPM/CocoaPods dual packaging)."
-version: 0.6.28
+version: 0.6.29
 homepage: https://github.com/wee91681-ops/cn_universal_map
 
 environment:

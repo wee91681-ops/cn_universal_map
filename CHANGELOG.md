@@ -2,6 +2,15 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.29] - 2026-12-20
+
+### Added
+- **工业级统一导航语音仲裁器（`NavVoiceController` + `NavVoicePriority`）**：
+  - 引入 4 级语音优先级模型（`critical > action > guidance > intro`）、`utteranceId` 有界 LRU 幂等去重、排队 TTL 过期淘汰与防死锁看门狗；
+  - 提供纯函数起步预检 `NavVoiceController.evaluateDeparturePolicy`，按与 `NavEngine` 同源的首段几何距离和车速动令阈值自动判定开场白正常播报或让位首转；
+  - `NavTtsService` 增量透传 `utteranceId` 并提供多实例安全共享的 `utteranceEvents` 广播流；
+  - iOS `AppleNavTtsHandler` 与 Android `AndroidNavTtsHandler` 同步支持 `tts#onEvent` 播毕回推与 300ms 音频焦点释放防抖；Android 冷启动单槽升级为 2 槽队列。
+
 ## [0.6.15] - 2026-12-17
 
 ### Fixed
