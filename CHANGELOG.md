@@ -2,6 +2,11 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.32] - 2026-12-20
+
+### Fixed
+- **修复 Android `javac` 确定性赋值编译错误**：将 `AndroidNavTtsHandler.focusChangeListener` 初始化移入构造函数中 `this.ttsHandler` 赋值之后，确保 JDK 17/21 严格编译通过。
+
 ## [0.6.31] - 2026-12-20
 
 ### Fixed

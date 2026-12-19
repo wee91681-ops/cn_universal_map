@@ -104,15 +104,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
         }
     };
 
-    private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS
-                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            ttsHandler.post(() -> {
-                if (isDisposed) return;
-                stopSpeakingAndReleaseFocus();
-            });
-        }
-    };
+    private final AudioManager.OnAudioFocusChangeListener focusChangeListener;
 
     private final Runnable focusWatchdogRunnable = () -> {
         if (isDisposed) return;
@@ -131,6 +123,15 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
         this.ttsThread = new HandlerThread("cn-universal-map-tts");
         this.ttsThread.start();
         this.ttsHandler = new Handler(this.ttsThread.getLooper());
+        this.focusChangeListener = focusChange -> {
+            if (focusChange == AudioManager.AUDIOFOCUS_LOSS
+                    || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                this.ttsHandler.post(() -> {
+                    if (isDisposed) return;
+                    stopSpeakingAndReleaseFocus();
+                });
+            }
+        };
         this.channel = new MethodChannel(messenger, CHANNEL_NAME);
         this.channel.setMethodCallHandler(this);
     }
