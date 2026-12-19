@@ -26,6 +26,10 @@ class NavDeviationEvaluation {
 abstract final class NavDeviationDetector {
   static const double maxSampleGapSeconds = 5.0;
   static const double stationarySpeedThresholdMps = 1.5;
+  static const double fullGpsHeadingSpeedMps = 4.0;
+  static const double headingDeadbandDeg = 1.5;
+  static const double headingSharpTurnDeg = 35.0;
+  static const double headingRoadBlendMaxDiffDeg = 45.0;
   static const double poorHeadingAccuracyMeters = 25.0;
   static const double unreliableGpsAccuracyMeters = 50.0;
   static const double distanceOffRouteMinDurationSec = 3.0;
@@ -42,7 +46,10 @@ abstract final class NavDeviationDetector {
     return math.max(30.0, 15.0 + acc);
   }
 
-  /// 航向防抖：低速（`< 1.5 m/s`）或精度较差（`> 25m`）时锁定绑路切线朝向（在途）或上一帧有效航向（偏航）。
+  /// 航向防抖与圆周角平滑：
+  /// 1. 低速（`< 1.5 m/s`）或精度较差（`> 25m`）时锁定绑路切线朝向（在途）或上一帧有效航向（偏航）；
+  /// 2. 城市低速区间（`1.5 ~ 4.0 m/s`）且在途小偏角时，按速度连续融合道路切线角与 GPS 航向，消除临界点跳变；
+  /// 3. 对最终目标航向执行最短圆周角（SLERP/EMA）低通滤波与 `1.5°` 微抖死区抑制，兼顾直线稳像与路口转向灵敏度。
   static double resolveEffectiveHeading({
     required NavLocation location,
     required double matchedSegmentBearingDeg,
@@ -55,12 +62,60 @@ abstract final class NavDeviationDetector {
         location.speedMps >= stationarySpeedThresholdMps &&
         location.horizontalAccuracyM <= poorHeadingAccuracyMeters;
 
+    final roadBearing = NavGeoMath.normalizeHeading(matchedSegmentBearingDeg);
+    final prevHeading = previousEffectiveHeadingDeg.isFinite
+        ? NavGeoMath.normalizeHeading(previousEffectiveHeadingDeg)
+        : null;
+
+    final double targetHeading;
     if (hasReliableGpsHeading) {
-      return NavGeoMath.normalizeHeading(rawHeading);
+      final gpsBearing = NavGeoMath.normalizeHeading(rawHeading);
+      if (isOnRoute && location.speedMps < fullGpsHeadingSpeedMps) {
+        final diffFromRoad = NavGeoMath.absAngleDiff(roadBearing, gpsBearing);
+        if (diffFromRoad <= headingRoadBlendMaxDiffDeg) {
+          final gpsWeight = ((location.speedMps - stationarySpeedThresholdMps) /
+                  (fullGpsHeadingSpeedMps - stationarySpeedThresholdMps))
+              .clamp(0.0, 1.0);
+          final roadToGps = NavGeoMath.shortestAngleDelta(
+            roadBearing,
+            gpsBearing,
+          );
+          targetHeading =
+              NavGeoMath.normalizeHeading(roadBearing + roadToGps * gpsWeight);
+        } else {
+          // 明显转向（>45°）时立刻信任 GPS 航向，不拖慢入弯视角
+          targetHeading = gpsBearing;
+        }
+      } else {
+        targetHeading = gpsBearing;
+      }
+    } else {
+      targetHeading = isOnRoute
+          ? roadBearing
+          : (prevHeading ?? roadBearing);
     }
-    return isOnRoute
-        ? NavGeoMath.normalizeHeading(matchedSegmentBearingDeg)
-        : NavGeoMath.normalizeHeading(previousEffectiveHeadingDeg);
+
+    if (prevHeading == null) {
+      return targetHeading;
+    }
+
+    final delta = NavGeoMath.shortestAngleDelta(prevHeading, targetHeading);
+    if (delta.abs() < headingDeadbandDeg) {
+      return prevHeading;
+    }
+
+    final double alpha;
+    if (delta.abs() >= headingSharpTurnDeg) {
+      alpha = 0.65;
+    } else if (location.speedMps >= 8.0) {
+      alpha = 0.50;
+    } else if (location.speedMps >= fullGpsHeadingSpeedMps) {
+      alpha = 0.35;
+    } else {
+      alpha = 0.25;
+    }
+
+    return NavGeoMath.normalizeHeading(prevHeading + delta * alpha);
   }
 
   /// 演化偏航累计窗口并判定是否触发偏航或回归原路线。

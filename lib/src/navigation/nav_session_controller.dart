@@ -258,21 +258,52 @@ class NavSessionController
       newRoute,
       initialHeading: value.navState.effectiveHeading,
     );
+    List<NavVoiceEvent> initialVoices = const <NavVoiceEvent>[];
     final loc = _latestLocation;
     if (loc != null) {
-      nextNav = engine.reduce(nextNav, loc).state;
+      final stepResult = engine.reduce(nextNav, loc);
+      nextNav = stepResult.state;
+      initialVoices = stepResult.voiceEvents;
     }
+
+    final latestVoice =
+        initialVoices.isNotEmpty ? initialVoices.last : value.lastVoiceEvent;
 
     _stateNotifier.value = value.copyWith(
       navState: nextNav,
       isReroutingInFlight: false,
       clearDegradedGuide: true,
+      lastVoiceEvent: latestVoice,
     );
+    // 先通知宿主换路（宿主会在此回调中重置语音去重窗口），再派发新路线首帧触发的紧迫语音事件，
+    // 防止重算落点恰好处于新首转弯 <40m 时因 spokenMilestoneKeys 已标记而永久吞音。
     onRouteChanged?.call(newRoute);
+    if (_isDisposed) return;
+
+    for (final voice in initialVoices) {
+      _dispatchVoiceEvent(voice);
+    }
 
     if (_isSessionActive && value.isAppInForeground) {
       _dispatchRenderFrame(immediate: true);
     }
+  }
+
+  void _dispatchVoiceEvent(NavVoiceEvent voice) {
+    final consumer = onVoiceEvent;
+    if (consumer == null) return;
+    unawaited(
+      Future<void>.sync(() => consumer(voice)).catchError(
+        (Object error, StackTrace stackTrace) {
+          CnUniversalMap.log(
+            MapLogLevel.warning,
+            '[NavSessionController] 语音事件回调异常',
+            error,
+            stackTrace,
+          );
+        },
+      ),
+    );
   }
 
   /// 喂入单帧定位样本（纯同步状态计算 + 异步无阻塞语音/重算/渲染分发）。
@@ -306,21 +337,7 @@ class NavSessionController
     NavVoiceEvent? latestVoice = prevSession.lastVoiceEvent;
     for (final voice in stepResult.voiceEvents) {
       latestVoice = voice;
-      final consumer = onVoiceEvent;
-      if (consumer != null) {
-        unawaited(
-          Future<void>.sync(() => consumer(voice)).catchError(
-            (Object error, StackTrace stackTrace) {
-              CnUniversalMap.log(
-                MapLogLevel.warning,
-                '[NavSessionController] 语音事件回调异常',
-                error,
-                stackTrace,
-              );
-            },
-          ),
-        );
-      }
+      _dispatchVoiceEvent(voice);
     }
 
     // 处理偏航重算或离线虚线方位引导更新

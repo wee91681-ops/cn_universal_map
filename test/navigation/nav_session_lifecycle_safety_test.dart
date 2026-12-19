@@ -154,5 +154,142 @@ void main() {
         isTrue,
       );
     });
+
+    test(
+      'updateRoute 在重算落点紧邻新首转弯 (<40m) 时先回调 onRouteChanged 再派发新路线首转语音（绝不吞音）',
+      () async {
+        final renderer = _StubNavRenderer();
+        addTearDown(renderer.dispose);
+
+        final callOrder = <String>[];
+        final emittedVoices = <NavVoiceEvent>[];
+
+        final controller = NavSessionController(
+          initialRoute: _buildSimpleRoute(),
+          renderer: renderer,
+          observeAppLifecycle: false,
+          onRouteChanged: (route) {
+            callOrder.add('routeChanged:${route.id}');
+          },
+          onVoiceEvent: (voice) {
+            callOrder.add('voice:${voice.milestone.name}:${voice.text}');
+            emittedVoices.add(voice);
+          },
+        );
+        addTearDown(controller.dispose);
+        controller.start();
+
+        // 喂入一帧当前位置
+        const curPos = LatLng(30.9768, 104.2824);
+        controller.ingestLocation(
+          NavLocation(
+            position: curPos,
+            heading: 0,
+            speedMps: 4,
+            horizontalAccuracyM: 5,
+            timestamp: DateTime(2026, 12, 17, 12, 1, 0),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        callOrder.clear();
+        emittedVoices.clear();
+
+        // 构造一条新路线：首段仅 30m 即右转进入新干道，使当前位置直接落入 action 阈值内
+        const turnPoint = LatLng(30.9768 + 30.0 / 111195.0, 104.2824);
+        final endPoint = LatLng(turnPoint.latitude, 104.2870);
+        final newRoute = NavRoute(
+          id: 'reroute_short_turn',
+          points: <LatLng>[curPos, turnPoint, endPoint],
+          steps: const <NavStep>[
+            NavStep(
+              startPointIndex: 0,
+              endPointIndex: 1,
+              maneuverType: NavManeuverType.depart,
+              roadName: '起步小路',
+              distanceMeters: 30,
+              durationSeconds: 8,
+            ),
+            NavStep(
+              startPointIndex: 1,
+              endPointIndex: 2,
+              maneuverType: NavManeuverType.right,
+              roadName: '新干道',
+              distanceMeters: 420,
+              durationSeconds: 45,
+            ),
+          ],
+          totalDistanceMeters: 450,
+          totalDurationSeconds: 53,
+        );
+
+        controller.updateRoute(newRoute);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(emittedVoices, hasLength(1));
+        expect(emittedVoices.single.milestone, NavVoiceMilestone.action);
+        expect(emittedVoices.single.text, contains('新干道'));
+        expect(callOrder.first, 'routeChanged:reroute_short_turn');
+        expect(callOrder.last, startsWith('voice:action:'));
+      },
+    );
+  });
+
+  group('NavDeviationDetector.resolveEffectiveHeading 圆周角平滑与低速抑抖', () {
+    NavLocation loc({
+      required double? heading,
+      required double speedMps,
+      double accuracy = 5.0,
+    }) {
+      return NavLocation(
+        position: const LatLng(30.9768, 104.2824),
+        heading: heading,
+        speedMps: speedMps,
+        horizontalAccuracyM: accuracy,
+        timestamp: DateTime(2026, 12, 17, 12, 0, 0),
+      );
+    }
+
+    test('低速在途 (2.5 m/s) GPS 航向突跳 24° 时经道路融合与低通平滑后单帧摆幅显著收敛 (<6°)', () {
+      final smoothed = NavDeviationDetector.resolveEffectiveHeading(
+        location: loc(heading: 24.0, speedMps: 2.5),
+        matchedSegmentBearingDeg: 0.0,
+        previousEffectiveHeadingDeg: 0.0,
+        isOnRoute: true,
+      );
+      expect(smoothed, greaterThan(0.0));
+      expect(smoothed, lessThan(6.0));
+    });
+
+    test('跨 0°/360° 圆周角 (355° -> 5°) 沿最短弧顺时针平滑穿越 0°，绝不反向大旋转', () {
+      final smoothed = NavDeviationDetector.resolveEffectiveHeading(
+        location: loc(heading: 5.0, speedMps: 10.0),
+        matchedSegmentBearingDeg: 0.0,
+        previousEffectiveHeadingDeg: 355.0,
+        isOnRoute: true,
+      );
+      // 355° + 10° * 0.50 = 360° -> 0.0°
+      expect(NavGeoMath.absAngleDiff(smoothed, 0.0), lessThan(0.01));
+    });
+
+    test('小于 1.5° 微抖死区保持上一帧航向纹丝不动', () {
+      final smoothed = NavDeviationDetector.resolveEffectiveHeading(
+        location: loc(heading: 91.2, speedMps: 10.0),
+        matchedSegmentBearingDeg: 90.0,
+        previousEffectiveHeadingDeg: 90.0,
+        isOnRoute: true,
+      );
+      expect(smoothed, 90.0);
+    });
+
+    test('大角度主动入弯 (>= 45°) 立刻信任 GPS 航向并采用高响应系数 (0.65)', () {
+      final smoothed = NavDeviationDetector.resolveEffectiveHeading(
+        location: loc(heading: 90.0, speedMps: 3.0),
+        matchedSegmentBearingDeg: 0.0,
+        previousEffectiveHeadingDeg: 0.0,
+        isOnRoute: true,
+      );
+      // 0° + 90° * 0.65 = 58.5°
+      expect(smoothed, closeTo(58.5, 0.01));
+    });
   });
 }
