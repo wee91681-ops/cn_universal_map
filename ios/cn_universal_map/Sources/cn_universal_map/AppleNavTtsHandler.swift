@@ -178,11 +178,24 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         return "spoken"
     }
 
-    private func handleStopOnAudioQueue() {
+    private func handleStopOnAudioQueue(emitCancelled: Bool = false) {
         pendingDeactivateWorkItem?.cancel()
         pendingDeactivateWorkItem = nil
         activeUtterance = nil
-        utteranceIdMap.removeAll()
+        if emitCancelled, !utteranceIdMap.isEmpty, let ch = channel {
+            let ids = Array(utteranceIdMap.values)
+            utteranceIdMap.removeAll()
+            DispatchQueue.main.async {
+                for id in ids where !id.isEmpty {
+                    ch.invokeMethod("tts#onEvent", arguments: [
+                        "utteranceId": id,
+                        "type": "cancelled",
+                    ])
+                }
+            }
+        } else {
+            utteranceIdMap.removeAll()
+        }
         if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -252,7 +265,7 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         }
         if type == .began {
             audioQueue.async { [weak self] in
-                self?.handleStopOnAudioQueue()
+                self?.handleStopOnAudioQueue(emitCancelled: true)
             }
         }
     }

@@ -2,6 +2,12 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.30] - 2026-12-20
+
+### Fixed
+- **修复 Android 原生编译缺陷**：修正 `AndroidNavTtsHandler.initTimeoutRunnable` 中遗留的 `pendingUtterance` 旧引用，改为调用 `failAndClearColdStartQueue()` 统一清理冷启动队列并回传 `error` 终结事件。
+- **修复 iOS 系统音频中断回调**：`AppleNavTtsHandler` 在收到 `AVAudioSession.interruptionNotification(.began)` 中断时主动回传 `tts#onEvent(cancelled)`，即时释放上层活跃播报槽位。
+
 ## [0.6.29] - 2026-12-20
 
 ### Added

@@ -120,7 +120,7 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     private final Runnable initTimeoutRunnable = () -> {
         if (isDisposed || initState != InitState.INITIALIZING) return;
         initState = InitState.FAILED;
-        pendingUtterance = null;
+        failAndClearColdStartQueue();
         flushInitCallbacks();
     };
 
