@@ -100,14 +100,14 @@ class NavEngine {
     final legStartS = geometry.arcLengthAtPointIndex(legMinPt);
     final legEndS = geometry.arcLengthAtPointIndex(legMaxPt);
 
-    // 3. 途经点 / 终段目的地到达判定（<= 25m 且临近本段弧长终点，杜绝环路起点误判到达）
+    // 3. 途经点 / 终段目的地到达判定（<= 35m 且临近本段弧长终点，兼顾路边停车并杜绝折返/环路误判）
     final distToLegTarget =
         NavGeoMath.distanceMeters(location.position, activeLeg.targetWaypoint);
     final legRemainingArc = math.max(0.0, legEndS - match.cumulativeArcMeters);
     final hasReachedLegTarget =
-        (distToLegTarget <= 25.0 && legRemainingArc <= 65.0) ||
-            (legRemainingArc <= 12.0 &&
-                match.perpendicularDistanceMeters <= 25.0);
+        (distToLegTarget <= 35.0 && legRemainingArc <= 80.0) ||
+            (legRemainingArc <= 15.0 &&
+                match.perpendicularDistanceMeters <= 30.0);
 
     if (hasReachedLegTarget) {
       return _handleLegTargetReached(

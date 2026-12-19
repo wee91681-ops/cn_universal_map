@@ -128,16 +128,19 @@ class NavVoiceController {
   /// 当前待播队列长度（只读，供诊断与单测观测）。
   int get queuedCount => _queue.length;
 
-  /// 纯函数起步首段预检：按与 [NavEngine] 完全一致的首段几何逻辑计算到首个转向点的距离，
-  /// 并结合当前车速的动令阈值 `max(40m, speed * 5s)` 决定开场白是否应让位给首转。
+  /// 纯函数起步首段预检：静止或低速起步（< 4m/s）始终正常播报开场安全提示，
+  /// 仅在已高速行驶且首转已临近动令窗口（`max(40m, speed * 5s) + safetyBufferMeters`）时让位给首转指令。
   static NavDepartureVoicePolicy evaluateDeparturePolicy({
     required NavRoute route,
     double currentSpeedMps = 0.0,
-    double safetyBufferMeters = 80.0,
+    double safetyBufferMeters = 30.0,
   }) {
     final safeSpeed = currentSpeedMps.isFinite && currentSpeedMps > 0.0
         ? currentSpeedMps
         : 0.0;
+    if (safeSpeed < 4.0) {
+      return NavDepartureVoicePolicy.normal;
+    }
     final actionThreshold = math.max(40.0, safeSpeed * 5.0);
     final yieldThreshold = actionThreshold + math.max(0.0, safetyBufferMeters);
 

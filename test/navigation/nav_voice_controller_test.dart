@@ -267,16 +267,23 @@ void main() {
         );
       }
 
-      // 35m 短首段（静止起步）：应让位给首转
+      // 35m / 80m 短首段静止或低速起步：必须正常播报开场安全提示，不可静默吞播报
       expect(
         NavVoiceController.evaluateDeparturePolicy(
           route: buildRoute(35),
           currentSpeedMps: 0,
         ),
-        NavDepartureVoicePolicy.yieldToAction,
+        NavDepartureVoicePolicy.normal,
+      );
+      expect(
+        NavVoiceController.evaluateDeparturePolicy(
+          route: buildRoute(80),
+          currentSpeedMps: 3.5,
+        ),
+        NavDepartureVoicePolicy.normal,
       );
 
-      // 300m 长首段（低速起步）：正常播开场白
+      // 300m 长首段（中速起步）：正常播开场白
       expect(
         NavVoiceController.evaluateDeparturePolicy(
           route: buildRoute(300),
@@ -285,10 +292,10 @@ void main() {
         NavDepartureVoicePolicy.normal,
       );
 
-      // 150m 首段但 72km/h (20m/s) 高速起步：actionThreshold=100m + 80m=180m -> 让位
+      // 110m 首段且 72km/h (20m/s) 高速行进中启动：actionThreshold=100m + 30m=130m -> 让位
       expect(
         NavVoiceController.evaluateDeparturePolicy(
-          route: buildRoute(150),
+          route: buildRoute(110),
           currentSpeedMps: 20,
         ),
         NavDepartureVoicePolicy.yieldToAction,
