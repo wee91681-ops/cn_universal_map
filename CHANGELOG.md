@@ -2,6 +2,11 @@
 
 All notable changes to `cn_universal_map` will be documented in this file.
 
+## [0.6.31] - 2026-12-20
+
+### Fixed
+- **修复 Android Java 前向引用编译错误**：将 `AndroidNavTtsHandler.deferredFocusAbandonRunnable` 声明调整至 `isDisposed` 字段之后，消除 `javac` 非法前向引用报错。
+
 ## [0.6.30] - 2026-12-20
 
 ### Fixed

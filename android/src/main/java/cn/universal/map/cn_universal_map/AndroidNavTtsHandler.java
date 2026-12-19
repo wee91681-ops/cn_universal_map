@@ -93,15 +93,16 @@ final class AndroidNavTtsHandler implements MethodChannel.MethodCallHandler {
     private final List<PendingUtterance> coldStartQueue = new ArrayList<>();
     private final List<Runnable> pendingInitCallbacks = new ArrayList<>();
     private final Set<String> pendingUtteranceIds = new HashSet<>();
+    private boolean holdsAudioFocus = false;
+    @Nullable
+    private AudioFocusRequest audioFocusRequestOreo;
+    private boolean isDisposed = false;
+
     private final Runnable deferredFocusAbandonRunnable = () -> {
         if (!isDisposed && pendingUtteranceIds.isEmpty()) {
             abandonAudioFocusIfHeld();
         }
     };
-    private boolean holdsAudioFocus = false;
-    @Nullable
-    private AudioFocusRequest audioFocusRequestOreo;
-    private boolean isDisposed = false;
 
     private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS
