@@ -3,6 +3,7 @@ import 'dart:ui' show Offset, Rect, Size;
 
 import 'package:flutter/foundation.dart';
 
+import '../navigation/nav_geometry.dart';
 import '../types/map_types.dart';
 
 /// 参与感知构图的折线图元描述（原生支持由 [MapPolyline] 一键转换并附带显著性权重）。
@@ -223,14 +224,14 @@ class MapCameraFramingSolver {
       );
     }
 
-    final approachMeters = _approxDistanceMeters(
+    final approachMeters = NavGeoMath.distanceMeters(
       approachOrigin,
       primaryNodes.first,
     );
     double primarySpanMeters = 0.0;
     for (var i = 0; i < primaryNodes.length; i++) {
       for (var j = i + 1; j < primaryNodes.length; j++) {
-        final d = _approxDistanceMeters(primaryNodes[i], primaryNodes[j]);
+        final d = NavGeoMath.distanceMeters(primaryNodes[i], primaryNodes[j]);
         if (d > primarySpanMeters) primarySpanMeters = d;
       }
     }
@@ -267,7 +268,7 @@ class MapCameraFramingSolver {
       showFocusToggle = false;
     } else if (primaryNodes.length >= 2) {
       showFocusToggle = evaluation.showFocusToggle ||
-          _approxDistanceMeters(approachOrigin, primaryNodes.first) >=
+          NavGeoMath.distanceMeters(approachOrigin, primaryNodes.first) >=
               multiNodeMinToggleDistanceMeters;
     } else {
       showFocusToggle = evaluation.showFocusToggle;
@@ -753,15 +754,6 @@ class MapCameraFramingSolver {
     if (candidates.isEmpty) return null;
     candidates.sort((a, b) => a.cost.compareTo(b.cost));
     return attempt.centerZ0ForShift(candidates.first.shift);
-  }
-
-  static double _approxDistanceMeters(LatLng a, LatLng b) {
-    const earthRadius = 6371000.0;
-    final dLat = (b.latitude - a.latitude) * math.pi / 180.0;
-    final dLng = (b.longitude - a.longitude) * math.pi / 180.0;
-    final meanLat = (a.latitude + b.latitude) * 0.5 * math.pi / 180.0;
-    final x = dLng * math.cos(meanLat);
-    return math.sqrt(x * x + dLat * dLat) * earthRadius;
   }
 }
 

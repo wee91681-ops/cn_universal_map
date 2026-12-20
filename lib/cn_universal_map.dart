@@ -27,6 +27,7 @@ export 'src/controller/universal_map_controller.dart'
 export 'src/coord/coord_transform.dart' show CoordTransform;
 export 'src/navigation/external_map_launcher.dart'
     show ExternalMapLauncher, ExternalMapProvider, ExternalNavTravelMode;
+export 'src/navigation/nav_geometry.dart' show NavGeoMath;
 export 'src/navigation/nav_tts_service.dart'
     show NavTtsService, NavTtsSpeakResult;
 export 'src/types/map_capabilities.dart'

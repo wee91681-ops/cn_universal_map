@@ -13,12 +13,33 @@ abstract final class NavGeoMath {
   /// Haversine 球面距离（米）。
   static double distanceMeters(LatLng a, LatLng b) {
     if (!a.isValid || !b.isValid) return 0.0;
-    final dLat = (b.latitude - a.latitude) * math.pi / 180.0;
-    final dLng = (b.longitude - a.longitude) * math.pi / 180.0;
+    return distanceMetersCoords(
+      a.latitude,
+      a.longitude,
+      b.latitude,
+      b.longitude,
+    );
+  }
+
+  /// Haversine 球面距离（米，原始经纬度重载，避免热路径额外构造 LatLng）。
+  static double distanceMetersCoords(
+    double lat1Deg,
+    double lng1Deg,
+    double lat2Deg,
+    double lng2Deg,
+  ) {
+    if (!lat1Deg.isFinite ||
+        !lng1Deg.isFinite ||
+        !lat2Deg.isFinite ||
+        !lng2Deg.isFinite) {
+      return 0.0;
+    }
+    final dLat = (lat2Deg - lat1Deg) * math.pi / 180.0;
+    final dLng = (lng2Deg - lng1Deg) * math.pi / 180.0;
     if (dLat.abs() < 1e-12 && dLng.abs() < 1e-12) return 0.0;
 
-    final lat1 = a.latitude * math.pi / 180.0;
-    final lat2 = b.latitude * math.pi / 180.0;
+    final lat1 = lat1Deg * math.pi / 180.0;
+    final lat2 = lat2Deg * math.pi / 180.0;
     final sinLat = math.sin(dLat * 0.5);
     final sinLng = math.sin(dLng * 0.5);
     final h = (sinLat * sinLat +
