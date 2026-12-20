@@ -27,6 +27,8 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
     private var interruptionObserver: NSObjectProtocol?
     private var didActivatePlaybackSession = false
     private var activeUtterance: AVSpeechUtterance?
+    private var pendingUtterance: AVSpeechUtterance?
+    private var pendingSpeakWorkItem: DispatchWorkItem?
     private var utteranceIdMap: [ObjectIdentifier: String] = [:]
     private var pendingDeactivateWorkItem: DispatchWorkItem?
 
@@ -166,21 +168,46 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         utterance.rate = min(max(rateRatio, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         utterance.volume = min(max(volume, 0.0), 1.0)
 
+        // 清理尚未落地的旧打断待播任务
+        pendingSpeakWorkItem?.cancel()
+        pendingSpeakWorkItem = nil
+        pendingUtterance = nil
+
         // 先登记当前活跃 utterance，避免异步 didCancel 回调误释放新播报的音频会话
         activeUtterance = utterance
         if let id = utteranceId, !id.isEmpty {
             utteranceIdMap[ObjectIdentifier(utterance)] = id
         }
         if interrupt, synthesizer.isSpeaking || synthesizer.isPaused {
+            // 串行状态机：先等待 didCancel / didFinish 释放旧语音（附 90ms 兜底），
+            // 避免 iOS 16–18（尤其蓝牙/CarPlay）同帧 stopSpeaking(.immediate) + speak() 引发吞字/静默
+            pendingUtterance = utterance
             synthesizer.stopSpeaking(at: .immediate)
+            let fallback = DispatchWorkItem { [weak self] in
+                self?.flushPendingUtteranceOnAudioQueue()
+            }
+            pendingSpeakWorkItem = fallback
+            audioQueue.asyncAfter(deadline: .now() + 0.09, execute: fallback)
+            return "spoken"
         }
         synthesizer.speak(utterance)
         return "spoken"
     }
 
+    private func flushPendingUtteranceOnAudioQueue() {
+        pendingSpeakWorkItem?.cancel()
+        pendingSpeakWorkItem = nil
+        guard let next = pendingUtterance else { return }
+        pendingUtterance = nil
+        synthesizer.speak(next)
+    }
+
     private func handleStopOnAudioQueue(emitCancelled: Bool = false) {
         pendingDeactivateWorkItem?.cancel()
         pendingDeactivateWorkItem = nil
+        pendingSpeakWorkItem?.cancel()
+        pendingSpeakWorkItem = nil
+        pendingUtterance = nil
         activeUtterance = nil
         if emitCancelled, !utteranceIdMap.isEmpty, let ch = channel {
             let ids = Array(utteranceIdMap.values)
@@ -208,6 +235,10 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.emitUtteranceEventIfTrackedOnAudioQueue(utterance, type: "done")
+            if self.pendingUtterance != nil && utterance !== self.pendingUtterance {
+                self.flushPendingUtteranceOnAudioQueue()
+                return
+            }
             if utterance === self.activeUtterance {
                 self.activeUtterance = nil
                 self.scheduleDeferredDeactivateOnAudioQueue()
@@ -221,6 +252,10 @@ final class AppleNavTtsHandler: NSObject, FlutterPlugin, AVSpeechSynthesizerDele
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.emitUtteranceEventIfTrackedOnAudioQueue(utterance, type: "cancelled")
+            if self.pendingUtterance != nil && utterance !== self.pendingUtterance {
+                self.flushPendingUtteranceOnAudioQueue()
+                return
+            }
             if utterance === self.activeUtterance {
                 self.activeUtterance = nil
                 self.scheduleDeferredDeactivateOnAudioQueue()

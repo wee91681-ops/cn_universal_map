@@ -267,14 +267,15 @@ void main() {
         );
       }
 
-      // 35m / 80m 短首段静止或低速起步：必须正常播报开场安全提示，不可静默吞播报
+      // 35m 路口超短首段：即使静止起步（speed=0）也必须让位给首转指令，避免开场白刚念一半被腰斩
       expect(
         NavVoiceController.evaluateDeparturePolicy(
           route: buildRoute(35),
           currentSpeedMps: 0,
         ),
-        NavDepartureVoicePolicy.normal,
+        NavDepartureVoicePolicy.yieldToAction,
       );
+      // 80m 低速起步（> 60m 让位阈值）：充裕，正常播报开场安全提示
       expect(
         NavVoiceController.evaluateDeparturePolicy(
           route: buildRoute(80),
@@ -333,6 +334,51 @@ void main() {
       expect(calls[1].arguments['text'], '您已偏航，正在重新规划路线');
       expect(calls[1].arguments['interrupt'], isTrue);
       expect(controller.queuedCount, 0);
+    });
+
+    test('同级 P1(action) 绝不互相硬掐，新 action 排队待当前句播毕后无缝接播', () async {
+      final completedIds = <String>[];
+      final sub = controller.utteranceCompleted.listen(completedIds.add);
+      addTearDown(sub.cancel);
+
+      await controller.handleNavVoiceEvent(
+        const NavVoiceEvent(
+          text: '前方右转进入大庆路',
+          legIndex: 0,
+          stepIndex: 1,
+          milestone: NavVoiceMilestone.action,
+          isUrgent: true,
+        ),
+      );
+      expect(calls.length, 1);
+
+      // 连续短路口触发第二条 action：不得 interrupt: true 硬掐第一条
+      await controller.handleNavVoiceEvent(
+        const NavVoiceEvent(
+          text: '前方30米左转进入西安路',
+          legIndex: 0,
+          stepIndex: 2,
+          milestone: NavVoiceMilestone.action,
+          isUrgent: true,
+        ),
+      );
+      expect(calls.length, 1);
+      expect(controller.queuedCount, 1);
+
+      // 第一条播完后自动无缝接播第二条
+      now = now.add(const Duration(seconds: 2));
+      tts.emitUtteranceEventForTesting(
+        const NavTtsUtteranceEvent(
+          utteranceId: 'nav:0:1:action',
+          type: NavTtsUtteranceEventType.done,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(calls.length, 2);
+      expect((calls[1].arguments as Map)['text'], '前方30米左转进入西安路');
+      expect((calls[1].arguments as Map)['interrupt'], isFalse);
+      expect(completedIds, contains('nav:0:1:action'));
     });
 
     test('原生返回 skipped_in_call 时立即释放活跃槽位不阻塞后续播报', () async {

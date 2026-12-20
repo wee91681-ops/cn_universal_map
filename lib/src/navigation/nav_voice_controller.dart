@@ -101,6 +101,8 @@ class NavVoiceController {
 
   final List<_QueuedVoiceItem> _queue = <_QueuedVoiceItem>[];
   final LinkedHashSet<String> _recentUtteranceIds = LinkedHashSet<String>();
+  final StreamController<String> _utteranceCompletedController =
+      StreamController<String>.broadcast();
 
   StreamSubscription<NavTtsUtteranceEvent>? _eventSub;
   _QueuedVoiceItem? _activeItem;
@@ -128,8 +130,11 @@ class NavVoiceController {
   /// 当前待播队列长度（只读，供诊断与单测观测）。
   int get queuedCount => _queue.length;
 
-  /// 纯函数起步首段预检：静止或低速起步（< 4m/s）始终正常播报开场安全提示，
-  /// 仅在已高速行驶且首转已临近动令窗口（`max(40m, speed * 5s) + safetyBufferMeters`）时让位给首转指令。
+  /// 某条语音真正播毕、被取消或看门狗释放后发出的 `utteranceId` 流。
+  Stream<String> get utteranceCompleted => _utteranceCompletedController.stream;
+
+  /// 纯函数起步首段预检：只要首转已临近动令窗口（`max(60m, speed * 5s + safetyBufferMeters)`），
+  /// 即便静止或在路口低速起步，也让位给首条转向指令，避免开场安全提示刚念一半就被路口动令腰斩。
   static NavDepartureVoicePolicy evaluateDeparturePolicy({
     required NavRoute route,
     double currentSpeedMps = 0.0,
@@ -138,11 +143,10 @@ class NavVoiceController {
     final safeSpeed = currentSpeedMps.isFinite && currentSpeedMps > 0.0
         ? currentSpeedMps
         : 0.0;
-    if (safeSpeed < 4.0) {
-      return NavDepartureVoicePolicy.normal;
-    }
-    final actionThreshold = math.max(40.0, safeSpeed * 5.0);
-    final yieldThreshold = actionThreshold + math.max(0.0, safetyBufferMeters);
+    final yieldThreshold = math.max(
+      60.0,
+      safeSpeed * 5.0 + math.max(0.0, safetyBufferMeters),
+    );
 
     final firstDist = _resolveFirstManeuverDistanceMeters(route);
     if (firstDist == null) {
@@ -253,11 +257,15 @@ class NavVoiceController {
       return;
     }
 
-    // 抢占规则：action / critical 可打断同级或更低优先级
-    final canPreempt =
-        request.priority.rank >= NavVoicePriority.action.rank &&
-            request.priority.rank >= active.request.priority.rank;
+    // 抢占规则：
+    // - critical（偏航/危险重算）可无条件打断任意级别；
+    // - action 仅允许打断更低级别（intro / guidance），绝不互相硬掐正在念的同级 action，
+    //   避免连续短路口或 stepIndex 瞬切时把当前转向播报拦腰截断。
+    final canPreempt = request.priority == NavVoicePriority.critical ||
+        (request.priority.rank >= NavVoicePriority.action.rank &&
+            request.priority.rank > active.request.priority.rank);
     if (canPreempt) {
+      final preemptedId = active.request.utteranceId;
       if (request.priority == NavVoicePriority.critical) {
         _queue.clear();
       } else {
@@ -265,19 +273,27 @@ class NavVoiceController {
           (queued) => queued.request.priority.rank <= request.priority.rank,
         );
       }
+      _emitCompleted(preemptedId);
       await _dispatchSpeak(item, interrupt: true);
       return;
     }
 
     // 低优开场白在已有活跃播报时直接让位丢弃，绝不积压到路口后补播
     if (request.priority == NavVoicePriority.intro) {
+      _emitCompleted(request.utteranceId);
       return;
     }
 
-    // guidance 等中优事件入队，同优先级仅保留最新一条，避免预告堆积
-    _queue.removeWhere(
-      (queued) => queued.request.priority == request.priority,
-    );
+    // 同级 action 或中优 guidance 入队：同优先级及更低优先级仅保留最新一条，播完当前句后无缝接播
+    if (request.priority == NavVoicePriority.action) {
+      _queue.removeWhere(
+        (queued) => queued.request.priority.rank <= request.priority.rank,
+      );
+    } else {
+      _queue.removeWhere(
+        (queued) => queued.request.priority == request.priority,
+      );
+    }
     _queue.add(item);
     _queue.sort(
       (a, b) => b.request.priority.rank.compareTo(a.request.priority.rank),
@@ -312,6 +328,13 @@ class NavVoiceController {
     _cancelWatchdog();
     unawaited(_eventSub?.cancel());
     _eventSub = null;
+    unawaited(_utteranceCompletedController.close());
+  }
+
+  void _emitCompleted(String utteranceId) {
+    if (_isDisposed || _utteranceCompletedController.isClosed) return;
+    if (utteranceId.isEmpty) return;
+    _utteranceCompletedController.add(utteranceId);
   }
 
   Future<void> _dispatchSpeak(
@@ -339,6 +362,7 @@ class NavVoiceController {
         result != NavTtsSpeakResult.queued) {
       _cancelWatchdog();
       _activeItem = null;
+      _emitCompleted(item.request.utteranceId);
       await _drainQueue();
     }
   }
@@ -351,6 +375,7 @@ class NavVoiceController {
 
     _cancelWatchdog();
     _activeItem = null;
+    _emitCompleted(event.utteranceId);
     unawaited(_drainQueue());
   }
 
@@ -382,6 +407,7 @@ class NavVoiceController {
       if (_isDisposed || seq != _speakDispatchSeq) return;
       if (_activeItem?.request.utteranceId == item.request.utteranceId) {
         _activeItem = null;
+        _emitCompleted(item.request.utteranceId);
         unawaited(_drainQueue());
       }
     });
