@@ -52,6 +52,14 @@ class MarkerIconGenerator {
 
   MarkerIconGenerator({this.maxEntries = 128});
 
+  /// Vulkan / ARM Mali 等移动 GPU 在 `ui.Image.toByteData(png)` 回读时要求
+  /// 行步长对齐（通常 64~256 字节，即 16~64 个 RGBA 像素）；非对齐像素宽度会触发
+  /// 扫描线水平折行花屏。向上对齐至 64px 整数倍可全 GPU 根治该缺陷。
+  static int alignPixelWidthForReadback(int rawPixelWidth) {
+    if (rawPixelWidth <= 0) return 64;
+    return ((rawPixelWidth + 63) ~/ 64) * 64;
+  }
+
   /// 当前已缓存条目数。
   int get cacheLength => _cache.length;
 
@@ -135,9 +143,16 @@ class MarkerIconGenerator {
           style.pointerHeight +
           (style.borderWidth + shadowPad) * 2;
 
+      final rawPixelWidth = (totalWidth * dpr).ceil();
+      final alignedPixelWidth = alignPixelWidthForReadback(rawPixelWidth);
+      final alignedLogicalWidth = alignedPixelWidth / dpr;
+      final pixelHeight = (totalHeight * dpr).ceil();
+
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
       canvas.scale(dpr, dpr);
+      // 水平居中绘制到 64px 对齐画布内，保证 anchor(0.5, 1.0) 与尖角顶点 tipX 像素级重合
+      canvas.translate((alignedLogicalWidth - totalWidth) * 0.5, 0.0);
 
       // 严格水平居中，确保 anchor(0.5, 1.0) 与尖角顶点 tipX 像素级重合
       final bodyRect = Rect.fromLTWH(
@@ -194,10 +209,7 @@ class MarkerIconGenerator {
       );
 
       picture = recorder.endRecording();
-      image = await picture.toImage(
-        (totalWidth * dpr).ceil(),
-        (totalHeight * dpr).ceil(),
-      );
+      image = await picture.toImage(alignedPixelWidth, pixelHeight);
       final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
       if (byteData == null) {
         throw StateError('Failed to encode marker bubble PNG for $cacheKey');
@@ -209,7 +221,7 @@ class MarkerIconGenerator {
       );
       final result = (
         icon: MapIcon.bytes(bytes, cacheKey: cacheKey),
-        logicalSize: Size(totalWidth, totalHeight),
+        logicalSize: Size(alignedLogicalWidth, totalHeight),
       );
 
       if (_cache.length >= maxEntries) {
