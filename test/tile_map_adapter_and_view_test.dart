@@ -509,5 +509,87 @@ void main() {
         controller.dispose();
       },
     );
+
+    testWidgets(
+      '_ClusteredMarkerLayer 严格保留 zIndex 升序：非聚合高优先级选中标点始终绘制在聚合组普通标点之上',
+      (WidgetTester tester) async {
+        final controller = UniversalMapController();
+        final spyProvider = _MemoryTestTileProvider();
+        final tileConfig = TileSourceConfig(
+          baseUrlTemplate: 'https://tiles.example.com/{z}/{x}/{y}.png',
+          coordSystem: TileCoordSystem.wgs84,
+          tileProviderOverride: spyProvider,
+        );
+
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: SizedBox(
+              width: 390,
+              height: 844,
+              child: UniversalMapView(
+                controller: controller,
+                tileSourceConfig: tileConfig,
+                initialCameraPosition: const CameraPosition(
+                  target: LatLng(30.6500, 104.0600),
+                  zoom: 15.0,
+                ),
+                markers: <MapMarker>{
+                  const MapMarker(
+                    id: 'selected_top',
+                    position: LatLng(30.6500, 104.0600),
+                    zIndex: 30,
+                    clusterGroupId: null,
+                    child: Text('SELECTED'),
+                  ),
+                  const MapMarker(
+                    id: 'normal_clustered_1',
+                    position: LatLng(30.6520, 104.0600),
+                    zIndex: 10,
+                    clusterGroupId: 'bubbles',
+                    child: Text('NORMAL_1'),
+                  ),
+                  const MapMarker(
+                    id: 'normal_clustered_2',
+                    position: LatLng(30.6480, 104.0620),
+                    zIndex: 10,
+                    clusterGroupId: 'bubbles',
+                    child: Text('NORMAL_2'),
+                  ),
+                  const MapMarker(
+                    id: 'fresh_mid',
+                    position: LatLng(30.6510, 104.0610),
+                    zIndex: 20,
+                    clusterGroupId: null,
+                    child: Text('FRESH'),
+                  ),
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final layer = tester.widget<fmap.MarkerLayer>(
+          find.byType(fmap.MarkerLayer),
+        );
+        expect(layer.markers.length, equals(4));
+
+        // 校验 flutter_map MarkerLayer 绘制顺序（靠后者在最顶层）：
+        // 普通聚合组标点 (zIndex=10) -> 新单标点 (zIndex=20) -> 选中标点 (zIndex=30)
+        String labelOf(fmap.Marker m) {
+          final gd = m.child as GestureDetector;
+          final text = gd.child as Text;
+          return text.data ?? '';
+        }
+
+        final labels = layer.markers.map(labelOf).toList();
+        expect(labels.sublist(0, 2), containsAll(<String>['NORMAL_1', 'NORMAL_2']));
+        expect(labels[2], equals('FRESH'));
+        expect(labels[3], equals('SELECTED'));
+
+        controller.dispose();
+      },
+    );
   });
 }

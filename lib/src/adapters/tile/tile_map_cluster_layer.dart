@@ -22,23 +22,29 @@ class _ClusteredMarkerLayer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final camera = fmap.MapCamera.of(context);
-    final result = <fmap.Marker>[];
-    final grouped = <String, List<MapMarker>>{};
+    final positioned = <({int zIndex, int order, fmap.Marker marker})>[];
+    final grouped = <String, List<({int order, MapMarker marker})>>{};
 
-    for (final m in markers) {
+    for (var idx = 0; idx < markers.length; idx++) {
+      final m = markers[idx];
       final gid = m.clusterGroupId;
       if (gid == null || gid.isEmpty) {
-        result.add(buildMarker(m));
+        positioned.add((zIndex: m.zIndex, order: idx, marker: buildMarker(m)));
       } else {
-        (grouped[gid] ??= <MapMarker>[]).add(m);
+        (grouped[gid] ??= <({int order, MapMarker marker})>[])
+            .add((order: idx, marker: m));
       }
     }
 
     const radiusSq = _clusterRadiusPx * _clusterRadiusPx;
     for (final group in grouped.values) {
       if (group.length <= 1) {
-        for (final m in group) {
-          result.add(buildMarker(m));
+        for (final entry in group) {
+          positioned.add((
+            zIndex: entry.marker.zIndex,
+            order: entry.order,
+            marker: buildMarker(entry.marker),
+          ));
         }
         continue;
       }
@@ -48,9 +54,12 @@ class _ClusteredMarkerLayer extends StatelessWidget {
         List<MapMarker> members,
         double sumLat,
         double sumLng,
+        int maxZIndex,
+        int maxOrder,
       })>[];
 
-      for (final m in group) {
+      for (final entry in group) {
+        final m = entry.marker;
         final display = toDisplay(m.position);
         final px = camera.latLngToScreenOffset(display);
         var merged = false;
@@ -65,6 +74,8 @@ class _ClusteredMarkerLayer extends StatelessWidget {
               members: c.members,
               sumLat: c.sumLat + display.latitude,
               sumLng: c.sumLng + display.longitude,
+              maxZIndex: math.max(c.maxZIndex, m.zIndex),
+              maxOrder: math.max(c.maxOrder, entry.order),
             );
             merged = true;
             break;
@@ -76,13 +87,19 @@ class _ClusteredMarkerLayer extends StatelessWidget {
             members: <MapMarker>[m],
             sumLat: display.latitude,
             sumLng: display.longitude,
+            maxZIndex: m.zIndex,
+            maxOrder: entry.order,
           ));
         }
       }
 
       for (final c in clusters) {
         if (c.members.length == 1) {
-          result.add(buildMarker(c.members.first));
+          positioned.add((
+            zIndex: c.maxZIndex,
+            order: c.maxOrder,
+            marker: buildMarker(c.members.first),
+          ));
           continue;
         }
         final count = c.members.length;
@@ -93,8 +110,10 @@ class _ClusteredMarkerLayer extends StatelessWidget {
         final badgeSize = count >= 100 ? 42.0 : (count >= 10 ? 38.0 : 34.0);
         final hitSize = math.max(44.0, badgeSize);
         final label = count > 99 ? '99+' : '$count';
-        result.add(
-          fmap.Marker(
+        positioned.add((
+          zIndex: c.maxZIndex,
+          order: c.maxOrder,
+          marker: fmap.Marker(
             point: centerDisplay,
             width: hitSize,
             height: hitSize,
@@ -136,11 +155,19 @@ class _ClusteredMarkerLayer extends StatelessWidget {
               ),
             ),
           ),
-        );
+        ));
       }
     }
 
-    return fmap.MarkerLayer(markers: result);
+    // 严格恢复 zIndex 升序（同 zIndex 保持输入顺序），防止退出聚合组的高优先级标点
+    // （如选中气泡）被后续追加的普通聚合组标点反压在底层。
+    positioned.sort((a, b) {
+      final zCmp = a.zIndex.compareTo(b.zIndex);
+      return zCmp != 0 ? zCmp : a.order.compareTo(b.order);
+    });
+    return fmap.MarkerLayer(
+      markers: positioned.map((e) => e.marker).toList(growable: false),
+    );
   }
 }
 
